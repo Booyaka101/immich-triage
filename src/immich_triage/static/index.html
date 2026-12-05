@@ -1,0 +1,1250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>Immich Triage: Burst Ranker &amp; Junk Quarantine</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+
+      --bg-canvas-light: #f4f6f9;
+      --bg-canvas-dark: #0f1217;
+      --bg-surface-light: #ffffff;
+      --bg-surface-dark: #171c24;
+      --bg-elevated-light: #eef2f7;
+      --bg-elevated-dark: #1f2631;
+      --text-main-light: #111827;
+      --text-main-dark: #eef2f7;
+      --text-muted-light: #4b5563;
+      --text-muted-dark: #9ca3af;
+      --border-light: #d1d5db;
+      --border-dark: #2c3544;
+      --accent-light: #0f62fe;
+      --accent-dark: #60a5fa;
+      --accent-contrast-light: #ffffff;
+      --accent-contrast-dark: #081224;
+      --keep-light: #15803d;
+      --keep-dark: #34d399;
+      --warn-light: #b45309;
+      --warn-dark: #fbbf24;
+      --danger-light: #b91c1c;
+      --danger-dark: #f87171;
+
+      --bg-canvas: var(--bg-canvas-light);
+      --bg-surface: var(--bg-surface-light);
+      --bg-elevated: var(--bg-elevated-light);
+      --text-main: var(--text-main-light);
+      --text-muted: var(--text-muted-light);
+      --border: var(--border-light);
+      --accent: var(--accent-light);
+      --accent-contrast: var(--accent-contrast-light);
+      --keep: var(--keep-light);
+      --warn: var(--warn-light);
+      --danger: var(--danger-light);
+
+      @media (prefers-color-scheme: dark) {
+        --bg-canvas: var(--bg-canvas-dark);
+        --bg-surface: var(--bg-surface-dark);
+        --bg-elevated: var(--bg-elevated-dark);
+        --text-main: var(--text-main-dark);
+        --text-muted: var(--text-muted-dark);
+        --border: var(--border-dark);
+        --accent: var(--accent-dark);
+        --accent-contrast: var(--accent-contrast-dark);
+        --keep: var(--keep-dark);
+        --warn: var(--warn-dark);
+        --danger: var(--danger-dark);
+      }
+
+      @supports (color: light-dark(white, black)) {
+        --bg-canvas: light-dark(var(--bg-canvas-light), var(--bg-canvas-dark));
+        --bg-surface: light-dark(var(--bg-surface-light), var(--bg-surface-dark));
+        --bg-elevated: light-dark(var(--bg-elevated-light), var(--bg-elevated-dark));
+        --text-main: light-dark(var(--text-main-light), var(--text-main-dark));
+        --text-muted: light-dark(var(--text-muted-light), var(--text-muted-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --accent: light-dark(var(--accent-light), var(--accent-dark));
+        --accent-contrast: light-dark(var(--accent-contrast-light), var(--accent-contrast-dark));
+        --keep: light-dark(var(--keep-light), var(--keep-dark));
+        --warn: light-dark(var(--warn-light), var(--warn-dark));
+        --danger: light-dark(var(--danger-light), var(--danger-dark));
+      }
+
+      accent-color: var(--accent);
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+
+    body {
+      margin: 0;
+      background: var(--bg-canvas);
+      color: var(--text-main);
+      line-height: 1.45;
+      min-block-size: 100dvh;
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+    }
+
+    :where(a:any-link, button, input, select, [tabindex="0"]):focus-visible {
+      outline: 3px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    button {
+      font: inherit;
+      cursor: pointer;
+      min-block-size: 36px;
+      min-inline-size: 36px;
+      padding: 0.4rem 0.8rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-surface);
+      color: var(--text-main);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.4rem;
+      font-weight: 500;
+    }
+
+    button:hover:not(:disabled) {
+      border-color: var(--accent);
+      background: var(--bg-elevated);
+    }
+
+    button:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    button.primary {
+      background: var(--accent);
+      color: var(--accent-contrast);
+      border-color: var(--accent);
+    }
+
+    button.primary:hover:not(:disabled) {
+      filter: brightness(1.08);
+      background: var(--accent);
+    }
+
+    button.keep-btn {
+      border-color: var(--keep);
+      color: var(--keep);
+    }
+
+    button.warn-btn {
+      border-color: var(--warn);
+      color: var(--warn);
+    }
+
+    button.danger-btn {
+      border-color: var(--danger);
+      color: var(--danger);
+    }
+
+    button.danger-solid {
+      background: var(--danger);
+      color: #ffffff;
+      border-color: var(--danger);
+    }
+
+    .app-header {
+      background: var(--bg-surface);
+      border-bottom: 1px solid var(--border);
+      padding: 0.75rem 1.25rem;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem 1.25rem;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+    }
+
+    .brand h1 {
+      font-size: 1.15rem;
+      margin: 0;
+      letter-spacing: -0.01em;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 0.15rem 0.55rem;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--bg-elevated);
+      color: var(--text-main);
+    }
+
+    .badge.keep {
+      border-color: var(--keep);
+      color: var(--keep);
+    }
+
+    .badge.warn {
+      border-color: var(--warn);
+      color: var(--warn);
+    }
+
+    .badge.danger {
+      border-color: var(--danger);
+      color: var(--danger);
+    }
+
+    .nav-tabs {
+      display: flex;
+      gap: 0.5rem;
+      align-items: center;
+    }
+
+    .nav-tabs button[aria-pressed="true"] {
+      background: var(--accent);
+      color: var(--accent-contrast);
+      border-color: var(--accent);
+    }
+
+    .stats-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.65rem;
+      align-items: center;
+      font-size: 0.85rem;
+      color: var(--text-muted);
+    }
+
+    .stats-strip strong {
+      color: var(--text-main);
+    }
+
+    main {
+      padding: 1.25rem;
+      max-inline-size: 1600px;
+      inline-size: 100%;
+      box-sizing: border-box;
+      margin-inline: auto;
+    }
+
+    .toolbar {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 0.8rem 1rem;
+      margin-bottom: 1rem;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+    }
+
+    .toolbar-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    .filter-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.4rem;
+    }
+
+    .filter-pills button[aria-pressed="true"] {
+      background: var(--accent);
+      color: var(--accent-contrast);
+      border-color: var(--accent);
+    }
+
+    .burst-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      gap: 1rem;
+    }
+
+    .junk-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+      gap: 1rem;
+    }
+
+    .card {
+      background: var(--bg-surface);
+      border: 2px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      transition: border-color 0.12s ease;
+    }
+
+    .card.is-winner {
+      border-color: var(--keep);
+    }
+
+    .card.is-selected {
+      border-color: var(--accent);
+    }
+
+    .card.is-focused {
+      box-shadow: 0 0 0 2px var(--accent);
+    }
+
+    .thumb-wrap {
+      position: relative;
+      background: #090b0f;
+      aspect-ratio: 4 / 3;
+      inline-size: 100%;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .thumb-wrap img {
+      inline-size: 100%;
+      block-size: 100%;
+      object-fit: contain;
+      display: block;
+    }
+
+    .thumb-overlay {
+      position: absolute;
+      inset-block-start: 0.5rem;
+      inset-inline: 0.5rem;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      pointer-events: none;
+    }
+
+    .thumb-overlay > * {
+      pointer-events: auto;
+    }
+
+    .card-body {
+      padding: 0.85rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.55rem;
+      flex: 1;
+    }
+
+    .card-title-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    .file-name {
+      font-weight: 600;
+      font-size: 0.92rem;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      margin: 0;
+    }
+
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 0.3rem 0.65rem;
+      font-size: 0.8rem;
+      color: var(--text-muted);
+    }
+
+    .metrics-grid span strong {
+      color: var(--text-main);
+    }
+
+    .reason-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.35rem;
+      margin: 0;
+      padding: 0;
+      list-style: none;
+    }
+
+    .reason-list li {
+      font-size: 0.75rem;
+      padding: 0.15rem 0.45rem;
+      border-radius: 6px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+    }
+
+    .card-actions {
+      margin-top: auto;
+      padding-top: 0.4rem;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.4rem;
+      align-items: center;
+    }
+
+    .select-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      font-size: 0.85rem;
+      min-block-size: 28px;
+      cursor: pointer;
+    }
+
+    .select-label input[type="checkbox"] {
+      inline-size: 18px;
+      block-size: 18px;
+    }
+
+    .empty-state {
+      background: var(--bg-surface);
+      border: 1px dashed var(--border);
+      border-radius: 12px;
+      padding: 2.5rem 1.5rem;
+      text-align: center;
+      color: var(--text-muted);
+    }
+
+    .empty-state h2 {
+      margin-top: 0;
+      color: var(--text-main);
+    }
+
+    .shortcut-footer {
+      background: var(--bg-surface);
+      border-top: 1px solid var(--border);
+      padding: 0.6rem 1.25rem;
+      font-size: 0.82rem;
+      color: var(--text-muted);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem 1rem;
+      justify-content: center;
+    }
+
+    kbd {
+      display: inline-block;
+      padding: 0.08rem 0.4rem;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: var(--bg-elevated);
+      color: var(--text-main);
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 0.78rem;
+    }
+
+    .toast-bar {
+      position: fixed;
+      inset-block-end: 3.25rem;
+      inset-inline-end: 1.25rem;
+      background: var(--bg-surface);
+      color: var(--text-main);
+      border: 1px solid var(--accent);
+      border-radius: 10px;
+      padding: 0.65rem 1rem;
+      box-shadow: 0 8px 24px rgb(0 0 0 / 0.25);
+      max-inline-size: min(420px, 90vw);
+      font-size: 0.9rem;
+      z-index: 20;
+    }
+
+    .toast-bar[hidden] {
+      display: none;
+    }
+
+    dialog:modal {
+      overscroll-behavior: contain;
+      background: var(--bg-surface);
+      color: var(--text-main);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.25rem 1.5rem;
+      max-inline-size: min(460px, 92vw);
+    }
+
+    dialog::backdrop {
+      overflow: hidden;
+      overscroll-behavior: contain;
+      background: rgb(0 0 0 / 0.6);
+    }
+
+    dialog h1 {
+      font-size: 1.15rem;
+      margin: 0 0 0.5rem 0;
+    }
+
+    .dialog-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 0.6rem;
+      margin-top: 1.25rem;
+    }
+
+    [hidden] {
+      display: none !important;
+    }
+  </style>
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand">
+      <h1>Immich Triage</h1>
+      <span id="mode-badge" class="badge" hidden>DRY RUN</span>
+      <span id="gpu-badge" class="badge">GPU: checking...</span>
+    </div>
+
+    <nav class="nav-tabs" aria-label="Triage views">
+      <button type="button" id="tab-bursts" aria-pressed="true"><span>Burst Ranker (<span id="burst-count-pill">0</span>)</span></button>
+      <button type="button" id="tab-junk" aria-pressed="false"><span>Junk Quarantine (<span id="junk-count-pill">0</span>)</span></button>
+    </nav>
+
+    <div class="stats-strip" id="stats-strip">
+      <span>Photos: <strong id="stat-total">0</strong></span>
+      <span>Losers: <strong id="stat-losers">0</strong></span>
+      <span>Junk: <strong id="stat-junk">0</strong></span>
+      <button type="button" id="btn-scan" title="Run incremental scan">Scan Library</button>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <section id="view-bursts" aria-label="Burst Ranker">
+      <div class="toolbar">
+        <div class="toolbar-group">
+          <button type="button" id="btn-prev-group" aria-label="Previous burst group">Prev [K]</button>
+          <span id="group-indicator" class="badge">No groups</span>
+          <button type="button" id="btn-next-group" aria-label="Next burst group">Next [J]</button>
+          <span id="group-source-badge" class="badge" hidden></span>
+        </div>
+        <div class="toolbar-group">
+          <button type="button" id="btn-select-losers">Select Losers [S]</button>
+          <button type="button" id="btn-burst-keep-all" class="keep-btn">Keep All [X]</button>
+          <button type="button" id="btn-burst-quarantine" class="warn-btn">Stage Selected to Review [Q]</button>
+          <button type="button" id="btn-burst-archive" class="primary">Archive Selected [A]</button>
+          <button type="button" id="btn-burst-trash" class="danger-btn">Trash Selected [D]</button>
+        </div>
+      </div>
+
+      <div id="burst-grid" class="burst-grid"></div>
+      <div id="burst-empty" class="empty-state" hidden>
+        <h2>No burst groups left to triage</h2>
+        <p>Run <code>immich-triage scan</code> or click Scan Library to cluster Immich duplicates and rapid photo bursts.</p>
+      </div>
+    </section>
+
+    <section id="view-junk" aria-label="Junk Quarantine" hidden>
+      <div class="toolbar">
+        <search>
+          <div class="filter-pills" id="junk-filters" role="group" aria-label="Junk categories">
+            <button type="button" data-cat="all" aria-pressed="true">All</button>
+            <button type="button" data-cat="meme" aria-pressed="false">Memes</button>
+            <button type="button" data-cat="screenshot" aria-pressed="false">Screenshots</button>
+            <button type="button" data-cat="blurry" aria-pressed="false">Blurry</button>
+            <button type="button" data-cat="exposure" aria-pressed="false">Dark / Blown</button>
+            <button type="button" data-cat="docs" aria-pressed="false">Receipts / Docs</button>
+          </div>
+        </search>
+        <div class="toolbar-group">
+          <label for="min-score-range">Min score: <strong id="min-score-val">0.00</strong></label>
+          <input id="min-score-range" type="range" min="0" max="0.95" step="0.05" value="0">
+          <label class="select-label">
+            <input id="chk-include-acted" type="checkbox">
+            Show reviewed
+          </label>
+          <button type="button" id="btn-junk-select-all">Select All</button>
+          <button type="button" id="btn-junk-clear">Clear</button>
+        </div>
+        <div class="toolbar-group">
+          <button type="button" id="btn-junk-keep" class="keep-btn">Keep Selected</button>
+          <button type="button" id="btn-junk-quarantine" class="warn-btn">Stage to Review [Q]</button>
+          <button type="button" id="btn-junk-archive" class="primary">Archive [A]</button>
+          <button type="button" id="btn-junk-restore" hidden>Restore to Timeline</button>
+          <button type="button" id="btn-junk-trash" class="danger-btn">Trash [D]</button>
+        </div>
+      </div>
+
+      <div id="junk-grid" class="junk-grid"></div>
+      <div id="junk-empty" class="empty-state" hidden>
+        <h2>No flagged junk items in this filter</h2>
+        <p>Everything here has been reviewed or cleared.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="shortcut-footer" aria-label="Keyboard shortcuts">
+    <span><kbd>J</kbd>/<kbd>K</kbd> Next/Prev</span>
+    <span><kbd>1</kbd>-<kbd>9</kbd> Set Winner</span>
+    <span><kbd>S</kbd> Select Losers</span>
+    <span><kbd>X</kbd> Keep All Burst / Toggle Junk</span>
+    <span><kbd>Q</kbd> Stage Review Album</span>
+    <span><kbd>A</kbd> Archive</span>
+    <span><kbd>D</kbd> Trash (Confirm)</span>
+    <span><kbd>Space</kbd> Toggle Focus Item</span>
+  </footer>
+
+  <div id="toast-announcer" class="toast-bar" role="status" aria-live="polite" hidden></div>
+
+  <dialog id="trash-dialog" aria-labelledby="trash-dialog-title">
+    <h1 id="trash-dialog-title">Move selected photos to Immich Trash?</h1>
+    <p id="trash-dialog-body">This sends DELETE /api/assets with force: false so items remain recoverable in Immich Trash.</p>
+    <form method="dialog">
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" autofocus>Cancel</button>
+        <button type="submit" value="confirm" class="danger-solid">Move to Trash</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script>
+    const state = {
+      view: "bursts",
+      bursts: [],
+      burstsTotal: 0,
+      groupIdx: 0,
+      burstSelected: new Set(),
+      junk: [],
+      junkTotal: 0,
+      junkCategory: "all",
+      junkMinScore: 0,
+      junkIncludeActed: false,
+      junkFocusIdx: 0,
+      junkSelected: new Set(),
+      pendingTrashIds: [],
+      stats: null,
+    };
+
+    const el = (id) => document.getElementById(id);
+    let toastTimer = null;
+
+    function showToast(message) {
+      const box = el("toast-announcer");
+      box.textContent = message;
+      box.hidden = false;
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => {
+        box.hidden = true;
+      }, 4200);
+    }
+
+    async function apiJson(url, options = {}) {
+      const resp = await fetch(url, {
+        headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+        ...options,
+      });
+      const text = await resp.text();
+      let payload = {};
+      try {
+        payload = text ? JSON.parse(text) : {};
+      } catch {
+        payload = { detail: text };
+      }
+      if (!resp.ok) {
+        throw new Error(payload.detail || `HTTP ${resp.status}`);
+      }
+      return payload;
+    }
+
+    function formatBytes(bytes) {
+      if (!bytes || bytes <= 0) return "-";
+      const mb = bytes / (1024 * 1024);
+      return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.round(bytes / 1024)} KB`;
+    }
+
+    function switchView(nextView) {
+      state.view = nextView;
+      const isBursts = nextView === "bursts";
+      el("view-bursts").hidden = !isBursts;
+      el("view-junk").hidden = isBursts;
+      el("tab-bursts").setAttribute("aria-pressed", String(isBursts));
+      el("tab-junk").setAttribute("aria-pressed", String(!isBursts));
+      if (isBursts) {
+        renderBurstGroup();
+      } else {
+        renderJunkGrid();
+      }
+    }
+
+    async function loadInitial() {
+      try {
+        const [health, stats, burstsData, junkData] = await Promise.all([
+          apiJson("/api/health"),
+          apiJson("/api/stats"),
+          apiJson("/api/bursts?limit=200"),
+          apiJson("/api/junk?limit=300"),
+        ]);
+        applyHealth(health);
+        applyStats(stats);
+        state.bursts = burstsData.items || [];
+        state.burstsTotal = burstsData.total ?? state.bursts.length;
+        state.junk = junkData.items || [];
+        state.junkTotal = junkData.total ?? state.junk.length;
+        el("burst-count-pill").textContent = String(state.burstsTotal);
+        el("junk-count-pill").textContent = String(state.junkTotal);
+        syncBurstSelection();
+        renderBurstGroup();
+        renderJunkGrid();
+      } catch (err) {
+        showToast(`Load error: ${err.message}`);
+      }
+    }
+
+    function applyHealth(health) {
+      el("mode-badge").hidden = !health.dry_run;
+      const gpuLabel = health.cuda_available
+        ? `GPU: ${health.gpu_name || "CUDA"}`
+        : "CPU mode";
+      el("gpu-badge").textContent = gpuLabel;
+      el("btn-scan").disabled = !health.immich_configured;
+    }
+
+    function applyStats(stats) {
+      state.stats = stats;
+      el("stat-total").textContent = String(stats.scored_assets ?? 0);
+      el("stat-losers").textContent = String(stats.burst_losers ?? 0);
+      el("stat-junk").textContent = String(stats.junk_total ?? 0);
+    }
+
+    async function refreshData() {
+      const [stats, burstsData, junkData] = await Promise.all([
+        apiJson("/api/stats"),
+        apiJson("/api/bursts?limit=200"),
+        apiJson(
+          `/api/junk?category=${encodeURIComponent(state.junkCategory)}&min_score=${state.junkMinScore}&include_acted=${state.junkIncludeActed}&limit=300`
+        ),
+      ]);
+      applyStats(stats);
+      state.bursts = burstsData.items || [];
+      state.burstsTotal = burstsData.total ?? state.bursts.length;
+      if (state.groupIdx >= state.bursts.length) {
+        state.groupIdx = Math.max(0, state.bursts.length - 1);
+      }
+      state.junk = junkData.items || [];
+      state.junkTotal = junkData.total ?? state.junk.length;
+      if (state.junkFocusIdx >= state.junk.length) {
+        state.junkFocusIdx = Math.max(0, state.junk.length - 1);
+      }
+      pruneJunkSelection();
+      el("burst-count-pill").textContent = String(state.burstsTotal);
+      el("junk-count-pill").textContent = String(state.junkTotal);
+      el("btn-junk-restore").hidden = !state.junkIncludeActed;
+      syncBurstSelection();
+      renderBurstGroup();
+      renderJunkGrid();
+    }
+
+    function buildThumbImage(assetId, altText, eager) {
+      const img = document.createElement("img");
+      img.src = `/api/thumb/${encodeURIComponent(assetId)}`;
+      img.alt = altText;
+      img.loading = eager ? "eager" : "lazy";
+      img.addEventListener("error", () => {
+        img.alt = `${altText} (thumbnail unavailable)`;
+        img.style.opacity = "0.25";
+      }, { once: true });
+      return img;
+    }
+
+    function pruneJunkSelection() {
+      const visibleIds = new Set(state.junk.map((item) => item.asset_id));
+      for (const id of Array.from(state.junkSelected)) {
+        if (!visibleIds.has(id)) {
+          state.junkSelected.delete(id);
+        }
+      }
+    }
+
+    function updateActionButtonLabels() {
+      const bCount = state.burstSelected.size;
+      const bSuffix = bCount > 0 ? ` (${bCount})` : "";
+      el("btn-burst-quarantine").textContent = `Stage Selected to Review${bSuffix} [Q]`;
+      el("btn-burst-archive").textContent = `Archive Selected${bSuffix} [A]`;
+      el("btn-burst-trash").textContent = `Trash Selected${bSuffix} [D]`;
+
+      const jCount = state.junkSelected.size;
+      const jSuffix = jCount > 0 ? ` (${jCount})` : "";
+      el("btn-junk-keep").textContent = `Keep Selected${jSuffix}`;
+      el("btn-junk-quarantine").textContent = `Stage to Review${jSuffix} [Q]`;
+      el("btn-junk-archive").textContent = `Archive${jSuffix} [A]`;
+      el("btn-junk-restore").textContent = `Restore to Timeline${jSuffix}`;
+      el("btn-junk-trash").textContent = `Trash${jSuffix} [D]`;
+    }
+
+    function syncBurstSelection() {
+      state.burstSelected.clear();
+      const grp = state.bursts[state.groupIdx];
+      if (!grp) return;
+      for (const m of grp.members) {
+        if (!m.is_winner) {
+          state.burstSelected.add(m.asset_id);
+        }
+      }
+    }
+
+    function renderBurstGroup() {
+      const grid = el("burst-grid");
+      const empty = el("burst-empty");
+      grid.replaceChildren();
+
+      if (!state.bursts.length) {
+        el("group-indicator").textContent = "0 / 0";
+        el("group-source-badge").hidden = true;
+        empty.hidden = false;
+        updateActionButtonLabels();
+        return;
+      }
+
+      empty.hidden = true;
+      const grp = state.bursts[state.groupIdx];
+      el("group-indicator").textContent = `Group ${state.groupIdx + 1} / ${state.bursts.length}`;
+      const srcBadge = el("group-source-badge");
+      srcBadge.textContent = grp.source.replace("_", " ");
+      srcBadge.hidden = false;
+
+      grp.members.forEach((member, idx) => {
+        const card = document.createElement("article");
+        card.className = "card";
+        if (member.is_winner) card.classList.add("is-winner");
+        if (state.burstSelected.has(member.asset_id)) card.classList.add("is-selected");
+
+        const thumbWrap = document.createElement("div");
+        thumbWrap.className = "thumb-wrap";
+        thumbWrap.appendChild(buildThumbImage(member.asset_id, member.original_file_name || `Burst frame ${idx + 1}`, true));
+
+        const overlay = document.createElement("div");
+        overlay.className = "thumb-overlay";
+        const rankBadge = document.createElement("span");
+        rankBadge.className = `badge ${member.is_winner ? "keep" : ""}`;
+        rankBadge.textContent = member.is_winner
+          ? (member.is_user_override ? "KEEP (PICKED)" : "KEEP #1")
+          : `RANK #${member.rank}`;
+        overlay.appendChild(rankBadge);
+
+        if (member.blink_detected) {
+          const blinkBadge = document.createElement("span");
+          blinkBadge.className = "badge danger";
+          blinkBadge.textContent = "BLINK";
+          overlay.appendChild(blinkBadge);
+        }
+        thumbWrap.appendChild(overlay);
+
+        const body = document.createElement("div");
+        body.className = "card-body";
+
+        const titleRow = document.createElement("div");
+        titleRow.className = "card-title-row";
+        const h2 = document.createElement("h2");
+        h2.className = "file-name";
+        h2.textContent = member.original_file_name || member.asset_id;
+        titleRow.appendChild(h2);
+        body.appendChild(titleRow);
+
+        const metrics = document.createElement("div");
+        metrics.className = "metrics-grid";
+        const earText = member.ear_min != null ? Number(member.ear_min).toFixed(2) : "n/a";
+        const resText = member.width && member.height ? `${member.width}x${member.height}` : "-";
+        const camera = [member.exif_make, member.exif_model].filter(Boolean).join(" ") || "No EXIF";
+        metrics.innerHTML = `
+          <span>Score: <strong>${Number(member.composite_score).toFixed(1)}</strong></span>
+          <span>Sharpness: <strong>${Number(member.sharpness_subject).toFixed(1)}</strong></span>
+          <span>Eyes/EAR: <strong>${earText}</strong></span>
+          <span>CLIP Qual: <strong>${Number(member.clip_quality_score).toFixed(2)}</strong></span>
+          <span>Res: <strong>${resText}</strong></span>
+          <span>Size: <strong>${formatBytes(member.file_size_bytes)}</strong></span>
+          <span>Camera: <strong>${escapeHtml(camera)}</strong></span>
+          <span>Faces: <strong>${member.face_count}</strong></span>
+        `;
+        body.appendChild(metrics);
+
+        const reasons = document.createElement("ul");
+        reasons.className = "reason-list";
+        for (const r of member.reasons || []) {
+          const li = document.createElement("li");
+          li.textContent = r;
+          reasons.appendChild(li);
+        }
+        body.appendChild(reasons);
+
+        const actions = document.createElement("div");
+        actions.className = "card-actions";
+
+        const winBtn = document.createElement("button");
+        winBtn.type = "button";
+        winBtn.className = member.is_winner ? "keep-btn" : "";
+        winBtn.textContent = member.is_winner ? `Winner [${idx + 1}]` : `Set Winner [${idx + 1}]`;
+        winBtn.disabled = member.is_winner;
+        winBtn.addEventListener("click", () => setBurstWinner(grp.group_id, member.asset_id));
+        actions.appendChild(winBtn);
+
+        const label = document.createElement("label");
+        label.className = "select-label";
+        const chk = document.createElement("input");
+        chk.type = "checkbox";
+        chk.checked = state.burstSelected.has(member.asset_id);
+        chk.addEventListener("change", () => {
+          if (chk.checked) state.burstSelected.add(member.asset_id);
+          else state.burstSelected.delete(member.asset_id);
+          renderBurstGroup();
+        });
+        label.appendChild(chk);
+        label.append("Select");
+        actions.appendChild(label);
+
+        body.appendChild(actions);
+        card.appendChild(thumbWrap);
+        card.appendChild(body);
+        grid.appendChild(card);
+      });
+      updateActionButtonLabels();
+    }
+
+    function renderJunkGrid() {
+      const grid = el("junk-grid");
+      const empty = el("junk-empty");
+      grid.replaceChildren();
+
+      if (!state.junk.length) {
+        empty.hidden = false;
+        updateActionButtonLabels();
+        return;
+      }
+      empty.hidden = true;
+
+      state.junk.forEach((item, idx) => {
+        const card = document.createElement("article");
+        card.className = "card";
+        if (state.junkSelected.has(item.asset_id)) card.classList.add("is-selected");
+        if (idx === state.junkFocusIdx) card.classList.add("is-focused");
+
+        const thumbWrap = document.createElement("div");
+        thumbWrap.className = "thumb-wrap";
+        thumbWrap.appendChild(buildThumbImage(item.asset_id, item.original_file_name || "Flagged photo", false));
+
+        const overlay = document.createElement("div");
+        overlay.className = "thumb-overlay";
+        const catBadge = document.createElement("span");
+        catBadge.className = "badge warn";
+        catBadge.textContent = `${String(item.junk_category || "").toUpperCase()} ${Number(item.junk_score).toFixed(2)}`;
+        overlay.appendChild(catBadge);
+        if (item.last_action === "quarantine") {
+          const stagedBadge = document.createElement("span");
+          stagedBadge.className = "badge keep";
+          stagedBadge.textContent = "STAGED";
+          overlay.appendChild(stagedBadge);
+        } else if (item.last_action) {
+          const actBadge = document.createElement("span");
+          actBadge.className = "badge";
+          actBadge.textContent = String(item.last_action).toUpperCase();
+          overlay.appendChild(actBadge);
+        }
+        thumbWrap.appendChild(overlay);
+
+        const body = document.createElement("div");
+        body.className = "card-body";
+        const h2 = document.createElement("h2");
+        h2.className = "file-name";
+        h2.textContent = item.original_file_name || item.asset_id;
+        body.appendChild(h2);
+
+        const reasons = document.createElement("ul");
+        reasons.className = "reason-list";
+        for (const r of item.junk_reasons || []) {
+          const li = document.createElement("li");
+          li.textContent = r;
+          reasons.appendChild(li);
+        }
+        body.appendChild(reasons);
+
+        const actions = document.createElement("div");
+        actions.className = "card-actions";
+        const label = document.createElement("label");
+        label.className = "select-label";
+        const chk = document.createElement("input");
+        chk.type = "checkbox";
+        chk.checked = state.junkSelected.has(item.asset_id);
+        chk.addEventListener("change", () => {
+          state.junkFocusIdx = idx;
+          if (chk.checked) state.junkSelected.add(item.asset_id);
+          else state.junkSelected.delete(item.asset_id);
+          renderJunkGrid();
+        });
+        label.appendChild(chk);
+        label.append("Select");
+        actions.appendChild(label);
+
+        body.appendChild(actions);
+        card.appendChild(thumbWrap);
+        card.appendChild(body);
+        grid.appendChild(card);
+      });
+      updateActionButtonLabels();
+    }
+
+    function escapeHtml(text) {
+      return String(text)
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;");
+    }
+
+    async function dismissBurstGroup(groupId) {
+      try {
+        const res = await apiJson(`/api/bursts/${encodeURIComponent(groupId)}/dismiss`, {
+          method: "POST",
+        });
+        showToast(`Kept all ${res.dismissed_count} frames in burst.`);
+        await refreshData();
+      } catch (err) {
+        showToast(`Failed to keep burst: ${err.message}`);
+      }
+    }
+
+    function scrollFocusedJunkIntoView() {
+      const card = el("junk-grid").querySelector(".card.is-focused");
+      if (card) card.scrollIntoView({ block: "nearest" });
+    }
+
+    async function setBurstWinner(groupId, assetId) {
+      try {
+        await apiJson(`/api/bursts/${encodeURIComponent(groupId)}/winner`, {
+          method: "POST",
+          body: JSON.stringify({ asset_id: assetId }),
+        });
+        await refreshData();
+        showToast("Updated KEEP #1 winner.");
+      } catch (err) {
+        showToast(`Failed to set winner: ${err.message}`);
+      }
+    }
+
+    function activeSelectionIds() {
+      if (state.view === "bursts") {
+        return Array.from(state.burstSelected);
+      }
+      if (state.junkSelected.size > 0) {
+        return Array.from(state.junkSelected);
+      }
+      const focused = state.junk[state.junkFocusIdx];
+      return focused ? [focused.asset_id] : [];
+    }
+
+    async function runAction(action, confirmTrash = false, explicitIds = null) {
+      const ids = explicitIds || activeSelectionIds();
+      if (!ids.length) {
+        showToast("No assets selected.");
+        return;
+      }
+      if (action === "trash" && !confirmTrash) {
+        state.pendingTrashIds = ids;
+        el("trash-dialog-body").textContent =
+          `Move ${ids.length} selected asset(s) to Immich Trash? Uses DELETE /api/assets with force: false.`;
+        el("trash-dialog").showModal();
+        return;
+      }
+      try {
+        const res = await apiJson("/api/actions", {
+          method: "POST",
+          body: JSON.stringify({
+            asset_ids: ids,
+            action,
+            confirm_trash: confirmTrash,
+          }),
+        });
+        if (state.view === "junk") {
+          for (const id of ids) state.junkSelected.delete(id);
+        }
+        const modeNote = res.dry_run ? " (dry run)" : "";
+        showToast(`${action.toUpperCase()}: ${res.count} asset(s)${modeNote}.`);
+        await refreshData();
+      } catch (err) {
+        showToast(`Action failed: ${err.message}`);
+      }
+    }
+
+    async function loadJunkFiltered() {
+      try {
+        const data = await apiJson(
+          `/api/junk?category=${encodeURIComponent(state.junkCategory)}&min_score=${state.junkMinScore}&include_acted=${state.junkIncludeActed}&limit=300`
+        );
+        state.junk = data.items || [];
+        state.junkTotal = data.total ?? state.junk.length;
+        state.junkFocusIdx = 0;
+        pruneJunkSelection();
+        el("junk-count-pill").textContent = String(state.junkTotal);
+        el("btn-junk-restore").hidden = !state.junkIncludeActed;
+        renderJunkGrid();
+      } catch (err) {
+        showToast(`Filter error: ${err.message}`);
+      }
+    }
+
+    // Event bindings
+    el("tab-bursts").addEventListener("click", () => switchView("bursts"));
+    el("tab-junk").addEventListener("click", () => switchView("junk"));
+
+    el("btn-prev-group").addEventListener("click", () => {
+      if (!state.bursts.length) return;
+      state.groupIdx = (state.groupIdx - 1 + state.bursts.length) % state.bursts.length;
+      syncBurstSelection();
+      renderBurstGroup();
+    });
+
+    el("btn-next-group").addEventListener("click", () => {
+      if (!state.bursts.length) return;
+      state.groupIdx = (state.groupIdx + 1) % state.bursts.length;
+      syncBurstSelection();
+      renderBurstGroup();
+    });
+
+    el("btn-select-losers").addEventListener("click", () => {
+      syncBurstSelection();
+      renderBurstGroup();
+      showToast(`Selected ${state.burstSelected.size} burst loser(s).`);
+    });
+
+    el("btn-burst-keep-all").addEventListener("click", () => {
+      const grp = state.bursts[state.groupIdx];
+      if (grp) dismissBurstGroup(grp.group_id);
+    });
+    el("btn-burst-quarantine").addEventListener("click", () => runAction("quarantine"));
+    el("btn-burst-archive").addEventListener("click", () => runAction("archive"));
+    el("btn-burst-trash").addEventListener("click", () => runAction("trash", false));
+
+    el("btn-junk-keep").addEventListener("click", () => runAction("keep"));
+    el("btn-junk-quarantine").addEventListener("click", () => runAction("quarantine"));
+    el("btn-junk-archive").addEventListener("click", () => runAction("archive"));
+    el("btn-junk-restore").addEventListener("click", () => runAction("restore"));
+    el("btn-junk-trash").addEventListener("click", () => runAction("trash", false));
+
+    el("chk-include-acted").addEventListener("change", (e) => {
+      state.junkIncludeActed = e.target.checked;
+      loadJunkFiltered();
+    });
+
+    el("btn-junk-select-all").addEventListener("click", () => {
+      for (const item of state.junk) state.junkSelected.add(item.asset_id);
+      renderJunkGrid();
+    });
+
+    el("btn-junk-clear").addEventListener("click", () => {
+      state.junkSelected.clear();
+      renderJunkGrid();
+    });
+
+    el("junk-filters").addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-cat]");
+      if (!btn) return;
+      state.junkCategory = btn.dataset.cat;
+      for (const b of el("junk-filters").querySelectorAll("button[data-cat]")) {
+        b.setAttribute("aria-pressed", String(b === btn));
+      }
+      loadJunkFiltered();
+    });
+
+    el("min-score-range").addEventListener("input", (e) => {
+      state.junkMinScore = Number(e.target.value);
+      el("min-score-val").textContent = state.junkMinScore.toFixed(2);
+    });
+    el("min-score-range").addEventListener("change", loadJunkFiltered);
+
+    el("btn-scan").addEventListener("click", async () => {
+      const btn = el("btn-scan");
+      btn.disabled = true;
+      btn.textContent = "Scanning...";
+      try {
+        const res = await apiJson("/api/scan", { method: "POST", body: JSON.stringify({}) });
+        showToast(`Scan finished: ${res.newly_scored} newly scored, ${res.burst_groups} bursts, ${res.junk_flagged} junk.`);
+        await refreshData();
+      } catch (err) {
+        showToast(`Scan failed: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Scan Library";
+      }
+    });
+
+    const trashDialog = el("trash-dialog");
+    trashDialog.addEventListener("close", () => {
+      const decision = trashDialog.returnValue;
+      trashDialog.returnValue = "";
+      const ids = state.pendingTrashIds.slice();
+      state.pendingTrashIds = [];
+      if (decision === "confirm" && ids.length) {
+        runAction("trash", true, ids);
+      }
+    });
+
+    document.addEventListener("keydown", (e) => {
+      if (trashDialog.open) return;
+      const tag = e.target && e.target.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      const key = e.key.toLowerCase();
+      if (key === "j" || e.key === "ArrowRight") {
+        if (state.view === "bursts" && state.bursts.length) {
+          state.groupIdx = (state.groupIdx + 1) % state.bursts.length;
+          syncBurstSelection();
+          renderBurstGroup();
+        } else if (state.view === "junk" && state.junk.length) {
+          state.junkFocusIdx = (state.junkFocusIdx + 1) % state.junk.length;
+          renderJunkGrid();
+          scrollFocusedJunkIntoView();
+        }
+      } else if (key === "k" || e.key === "ArrowLeft") {
+        if (state.view === "bursts" && state.bursts.length) {
+          state.groupIdx = (state.groupIdx - 1 + state.bursts.length) % state.bursts.length;
+          syncBurstSelection();
+          renderBurstGroup();
+        } else if (state.view === "junk" && state.junk.length) {
+          state.junkFocusIdx = (state.junkFocusIdx - 1 + state.junk.length) % state.junk.length;
+          renderJunkGrid();
+          scrollFocusedJunkIntoView();
+        }
+      } else if (key >= "1" && key <= "9" && state.view === "bursts") {
+        const idx = Number(key) - 1;
+        const grp = state.bursts[state.groupIdx];
+        if (grp && grp.members[idx]) {
+          setBurstWinner(grp.group_id, grp.members[idx].asset_id);
+        }
+      } else if (key === "s" && state.view === "bursts") {
+        syncBurstSelection();
+        renderBurstGroup();
+        showToast(`Selected ${state.burstSelected.size} burst loser(s).`);
+      } else if (key === "x" && state.view === "bursts") {
+        const grp = state.bursts[state.groupIdx];
+        if (grp) dismissBurstGroup(grp.group_id);
+      } else if (key === "a") {
+        runAction("archive");
+      } else if (key === "q") {
+        runAction("quarantine");
+      } else if (key === "d") {
+        runAction("trash", false);
+      } else if ((e.key === " " || key === "x") && state.view === "junk") {
+        const focused = state.junk[state.junkFocusIdx];
+        if (focused) {
+          e.preventDefault();
+          if (state.junkSelected.has(focused.asset_id)) {
+            state.junkSelected.delete(focused.asset_id);
+          } else {
+            state.junkSelected.add(focused.asset_id);
+          }
+          renderJunkGrid();
+        }
+      }
+    });
+
+    loadInitial();
+  </script>
+</body>
+</html>

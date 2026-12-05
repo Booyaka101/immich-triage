@@ -1,0 +1,268 @@
+"""Edge-case tests for empty libraries, corrupt thumbnails, incremental updates, and winner overrides."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+from typer.testing import CliRunner
+
+from immich_triage.cli import app as cli_app
+from immich_triage.client import ImmichClient
+from immich_triage.config import resolve_settings
+from immich_triage.db import TriageDB
+from immich_triage.pipeline import calibrate_thresholds, execute_triage_action, run_scan
+from tests.fixtures import (
+    make_immich_asset_dto,
+    make_meme_jpeg,
+    make_motion_blurred_jpeg,
+    make_sharp_portrait_jpeg,
+)
+from tests.mock_immich import MockImmichState, create_mock_immich_app
+
+CACHED_FACE_MODEL = Path(__file__).resolve().parent.parent / ".triage-data" / "models" / "face_landmarker.task"
+
+
+@pytest.mark.asyncio
+async def test_empty_library_scan_and_partial_errors(tmp_path: Path) -> None:
+    empty_state = MockImmichState(assets=[], thumbnails={}, duplicate_groups=[])
+    settings = resolve_settings(data_dir=tmp_path / "empty_data")
+    if CACHED_FACE_MODEL.exists():
+        settings.face_model_path = CACHED_FACE_MODEL
+
+    async with ImmichClient(
+        "http://mock.local",
+        empty_state.api_key,
+        transport=httpx.ASGITransport(app=create_mock_immich_app(empty_state)),
+    ) as client:
+        empty_report = await run_scan(settings, dry_run=True, client_override=client)
+        assert empty_report.total_images == 0
+        assert empty_report.burst_groups == 0
+        assert empty_report.junk_flagged == 0
+
+    # Library with 1 missing thumb (404), 1 corrupt bytes, and 2 valid frames whose updatedAt bumps
+    id_ok1 = "00000000-0000-4000-8000-000000000101"
+    id_ok2 = "00000000-0000-4000-8000-000000000102"
+    id_missing = "00000000-0000-4000-8000-000000000103"
+    id_corrupt = "00000000-0000-4000-8000-000000000104"
+
+    state = MockImmichState(
+        assets=[
+            make_immich_asset_dto(id_ok1, file_name="ok1.jpg", updated_at="2026-10-15T10:00:00Z"),
+            make_immich_asset_dto(id_ok2, file_name="ok2.jpg", updated_at="2026-10-15T10:00:00Z"),
+            make_immich_asset_dto(id_missing, file_name="miss.jpg"),
+            make_immich_asset_dto(id_corrupt, file_name="bad.jpg"),
+        ],
+        thumbnails={
+            id_ok1: make_sharp_portrait_jpeg(eyes_open=True),
+            id_ok2: make_sharp_portrait_jpeg(eyes_open=False),
+            id_corrupt: b"corrupt-jpeg-payload",
+        },
+        duplicate_groups=[{"duplicateId": "dup-edge", "assetIds": [id_ok1, id_ok2]}],
+    )
+
+    settings2 = resolve_settings(data_dir=tmp_path / "edge_data")
+    if CACHED_FACE_MODEL.exists():
+        settings2.face_model_path = CACHED_FACE_MODEL
+
+    async with ImmichClient(
+        "http://mock.local",
+        state.api_key,
+        transport=httpx.ASGITransport(app=create_mock_immich_app(state)),
+    ) as client:
+        r1 = await run_scan(settings2, dry_run=True, client_override=client)
+        assert r1.total_images == 4
+        assert r1.newly_scored == 2
+        assert r1.fetch_errors == 1
+        assert r1.decode_errors == 1
+        assert r1.burst_groups == 1
+
+        # Override winner manually, then bump updatedAt on id_ok1 and remove missing/corrupt
+        async with TriageDB(settings2.db_path) as db:
+            ok = await db.set_burst_winner("dup:dup-edge", id_ok2)
+            assert ok is True
+
+        state.assets = [
+            make_immich_asset_dto(id_ok1, file_name="ok1.jpg", updated_at="2026-10-16T10:00:00Z"),
+            make_immich_asset_dto(id_ok2, file_name="ok2.jpg", updated_at="2026-10-15T10:00:00Z"),
+        ]
+        r2 = await run_scan(settings2, dry_run=True, client_override=client)
+        assert r2.newly_scored == 1
+        assert r2.cached_skipped == 1
+
+        # Manual override must survive incremental rescan
+        async with TriageDB(settings2.db_path) as db:
+            bursts = await db.list_burst_groups()
+            assert bursts["items"][0]["winner_asset_id"] == id_ok2
+
+
+def test_doctor_json_offline_report(tmp_path: Path) -> None:
+    runner = CliRunner()
+    res = runner.invoke(
+        cli_app,
+        [
+            "doctor",
+            "--no-download-face-model",
+            "--no-download-onnx-model",
+            "--data-dir",
+            str(tmp_path / "doc"),
+            "--json",
+        ],
+    )
+    assert res.exit_code == 1
+    payload = json.loads(res.stdout)
+    assert payload["checks"]["sqlite"]["ok"] is True
+    assert payload["checks"]["onnx_fallback"]["ok"] is True
+    assert payload["checks"]["immich"]["skipped"] is True
+
+
+@pytest.mark.asyncio
+async def test_restore_reappears_remote_sync_ignore_album_and_reclassify(tmp_path: Path) -> None:
+    id_keep = "00000000-0000-4000-8000-000000000201"
+    id_los = "00000000-0000-4000-8000-000000000202"
+    id_meme = "00000000-0000-4000-8000-000000000203"
+    id_alb = "00000000-0000-4000-8000-000000000204"
+
+    state = MockImmichState(
+        assets=[
+            make_immich_asset_dto(id_keep, file_name="k1.jpg", is_favorite=True),
+            make_immich_asset_dto(id_los, file_name="k2.jpg"),
+            make_immich_asset_dto(
+                id_meme,
+                file_name="IMG-20261015-WA0010.jpg",
+                original_path="/WhatsApp/IMG-20261015-WA0010.jpg",
+                make=None,
+                model=None,
+            ),
+            make_immich_asset_dto(
+                id_alb,
+                file_name="IMG-20261015-WA0011.jpg",
+                original_path="/WhatsApp/IMG-20261015-WA0011.jpg",
+                make=None,
+                model=None,
+            ),
+        ],
+        thumbnails={
+            id_keep: make_sharp_portrait_jpeg(eyes_open=True),
+            id_los: make_motion_blurred_jpeg(25),
+            id_meme: make_meme_jpeg("CACHED", "MEME"),
+            id_alb: make_meme_jpeg("ALBUM", "EXEMPT"),
+        },
+        duplicate_groups=[{"duplicateId": "dup-sync", "assetIds": [id_keep, id_los]}],
+        albums=[{"id": "alb-1", "albumName": "Saved Art", "description": None}],
+        album_assets={"alb-1": [id_alb]},
+    )
+
+    settings = resolve_settings(
+        data_dir=tmp_path / "sync_data",
+        ignore_albums=["Saved Art"],
+    )
+    if CACHED_FACE_MODEL.exists():
+        settings.face_model_path = CACHED_FACE_MODEL
+
+    async with ImmichClient(
+        "http://mock.local",
+        state.api_key,
+        transport=httpx.ASGITransport(app=create_mock_immich_app(state)),
+    ) as client:
+        r1 = await run_scan(settings, dry_run=True, client_override=client)
+        assert r1.total_images == 4
+        flagged_ids = {j["asset_id"] for j in r1.junk_summaries}
+        # id_alb is exempted via --ignore-album; id_meme is flagged
+        assert id_alb not in flagged_ids
+        assert id_meme in flagged_ids
+
+        # Archive id_meme, then restore it -> restore must bring it back to unreviewed junk list
+        async with TriageDB(settings.db_path) as db:
+            await execute_triage_action(db, client, asset_ids=[id_meme], action="archive")
+            junk_hidden = await db.list_junk_assets()
+            assert id_meme not in {x["asset_id"] for x in junk_hidden["items"]}
+            await execute_triage_action(db, client, asset_ids=[id_meme], action="restore")
+            junk_restored = await db.list_junk_assets()
+            assert id_meme in {x["asset_id"] for x in junk_restored["items"]}
+
+        # Reclassify cached assets by moving id_meme into an ignored album without re-scoring
+        state.album_assets["alb-1"].append(id_meme)
+        r2 = await run_scan(settings, dry_run=True, client_override=client)
+        assert r2.newly_scored == 0
+        assert r2.cached_skipped == 4
+        assert id_meme not in {j["asset_id"] for j in r2.junk_summaries}
+
+        # Remove id_meme from ignored album again and verify cached reclassification restores flag
+        state.album_assets["alb-1"].remove(id_meme)
+        r2b = await run_scan(settings, dry_run=True, client_override=client)
+        assert r2b.newly_scored == 0
+        assert id_meme in {j["asset_id"] for j in r2b.junk_summaries}
+
+        # Archive id_los directly on Immich -> next scan syncs visibility and drops active burst
+        state.assets[1]["visibility"] = "archive"
+        state.assets[1]["isArchived"] = True
+        r3 = await run_scan(settings, dry_run=True, client_override=client)
+        assert r3.burst_groups == 0
+        async with TriageDB(settings.db_path) as db:
+            bursts = await db.list_burst_groups()
+            assert bursts["total"] == 0 and bursts["items"] == []
+
+
+def test_calibrate_thresholds_and_cli(tmp_path: Path) -> None:
+    runner = CliRunner()
+    empty_res = runner.invoke(cli_app, ["calibrate", "--data-dir", str(tmp_path / "missing_db")])
+    assert empty_res.exit_code == 1
+    assert "Error:" in empty_res.stderr
+
+    state = MockImmichState(
+        assets=[
+            make_immich_asset_dto("00000000-0000-4000-8000-000000000301", file_name="fav1.jpg", is_favorite=True),
+            make_immich_asset_dto("00000000-0000-4000-8000-000000000302", file_name="fav2.jpg", is_favorite=True),
+            make_immich_asset_dto(
+                "00000000-0000-4000-8000-000000000303",
+                file_name="IMG-20261015-WA0020.jpg",
+                make=None,
+                model=None,
+                visibility="archive",
+            ),
+            make_immich_asset_dto(
+                "00000000-0000-4000-8000-000000000304",
+                file_name="blur_arch.jpg",
+                visibility="archive",
+            ),
+        ],
+        thumbnails={
+            "00000000-0000-4000-8000-000000000301": make_sharp_portrait_jpeg(eyes_open=True),
+            "00000000-0000-4000-8000-000000000302": make_sharp_portrait_jpeg(eyes_open=True, bokeh_bg=True),
+            "00000000-0000-4000-8000-000000000303": make_meme_jpeg("ARCHIVED", "MEME"),
+            "00000000-0000-4000-8000-000000000304": make_motion_blurred_jpeg(27),
+        },
+    )
+    data_dir = tmp_path / "cal_data"
+    settings = resolve_settings(data_dir=data_dir)
+    if CACHED_FACE_MODEL.exists():
+        settings.face_model_path = CACHED_FACE_MODEL
+
+    async def _seed_and_calibrate():
+        async with ImmichClient(
+            "http://mock.local",
+            state.api_key,
+            transport=httpx.ASGITransport(app=create_mock_immich_app(state)),
+        ) as client:
+            await run_scan(settings, dry_run=True, include_archived=True, client_override=client)
+        return await calibrate_thresholds(settings, save=True, min_samples=2)
+
+    cal_rep = asyncio.run(_seed_and_calibrate())
+    assert cal_rep.sufficient_data is True
+    assert cal_rep.positive_keep_samples == 2
+    assert cal_rep.negative_junk_samples == 2
+    assert cal_rep.saved_config_path is not None
+    assert Path(cal_rep.saved_config_path).exists()
+
+    reloaded = resolve_settings(data_dir=data_dir)
+    assert reloaded.meme_threshold == cal_rep.recommended_meme_threshold
+    assert reloaded.blur_threshold == cal_rep.recommended_blur_threshold
+
+    cli_res = runner.invoke(cli_app, ["calibrate", "--data-dir", str(data_dir), "--json"])
+    assert cli_res.exit_code == 0
+    cli_json = json.loads(cli_res.stdout)
+    assert cli_json["sufficient_data"] is True

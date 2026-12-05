@@ -1,0 +1,13 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.git/
+.pytest_cache/
+.ruff_cache/
+.scratch/
+dist/
+build/
+*.db
+*.sqlite
+PROGRESS.md

@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Cache HuggingFace and test face models
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/huggingface
+            ${{ runner.os == 'Windows' && format('{0}\immich-triage-test-models', runner.temp) || '/tmp/immich-triage-test-models' }}
+          key: ml-models-${{ runner.os }}-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            ml-models-${{ runner.os }}-
+
+      - name: Install CPU PyTorch and dev dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -e ".[dev]"
+
+      - name: Install Playwright Chromium (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: python -m playwright install --with-deps chromium
+
+      - name: Install Playwright Chromium (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: python -m playwright install chromium
+
+      - name: Lint with Ruff
+        shell: bash
+        run: ruff check src tests
+
+      - name: Run pytest suite
+        shell: bash
+        run: pytest -v
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build sdist and wheel
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+          twine check dist/*
+
+      - name: Verify sdist contents
+        shell: bash
+        run: |
+          python - <<'EOF'
+          import glob, tarfile
+          sdist = glob.glob("dist/*.tar.gz")[0]
+          with tarfile.open(sdist, "r:gz") as tf:
+              names = tf.getnames()
+          required = [
+              "tests/conftest.py",
+              "src/immich_triage/static/index.html",
+              "docs/burst_ranker.png",
+              "docs/junk_quarantine.png",
+              "README.md",
+              "CHANGELOG.md",
+              "LICENSE",
+          ]
+          for req in required:
+              assert any(n.endswith("/" + req) for n in names), f"Missing {req} in sdist"
+          print(f"Verified sdist {sdist}: {len(names)} entries")
+          EOF
+
+      - name: Smoke-test clean wheel install
+        shell: bash
+        run: |
+          python -m venv /tmp/pkgvenv
+          /tmp/pkgvenv/bin/python -m pip install --upgrade pip
+          /tmp/pkgvenv/bin/python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          /tmp/pkgvenv/bin/python -m pip install dist/*.whl
+          /tmp/pkgvenv/bin/immich-triage --version
+          python - <<'EOF'
+          import json, subprocess
+          res = subprocess.run(
+              ["/tmp/pkgvenv/bin/immich-triage", "doctor", "--data-dir", "/tmp/docdata", "--json"],
+              capture_output=True,
+              text=True,
+          )
+          data = json.loads(res.stdout)
+          assert data["checks"]["sqlite"]["ok"] is True, data
+          print("Wheel smoke test passed:", data["version"])
+          EOF
