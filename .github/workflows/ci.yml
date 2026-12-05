@@ -40,7 +40,7 @@ jobs:
         shell: bash
         run: |
           python -m pip install --upgrade pip
-          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -e ".[dev]"
 
       - name: Install Playwright Chromium (Linux)
@@ -104,7 +104,7 @@ jobs:
         run: |
           python -m venv /tmp/pkgvenv
           /tmp/pkgvenv/bin/python -m pip install --upgrade pip
-          /tmp/pkgvenv/bin/python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          /tmp/pkgvenv/bin/python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
           /tmp/pkgvenv/bin/python -m pip install dist/*.whl
           /tmp/pkgvenv/bin/immich-triage --version
           python - <<'EOF'
@@ -114,6 +114,7 @@ jobs:
               capture_output=True,
               text=True,
           )
+          assert res.stdout.strip(), f"Empty doctor stdout; stderr={res.stderr}"
           data = json.loads(res.stdout)
           assert data["checks"]["sqlite"]["ok"] is True, data
           print("Wheel smoke test passed:", data["version"])
