@@ -6,6 +6,7 @@ import asyncio
 import atexit
 import json
 import os
+import sys
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -14,11 +15,17 @@ from pathlib import Path
 from typing import Any
 
 from immich_triage.bursts import cluster_and_rank_bursts
-from immich_triage.client import DuplicateGroup, ExifInfo, ImmichAsset, ImmichClient
+from immich_triage.client import DuplicateGroup, ExifInfo, ImmichApiError, ImmichAsset, ImmichClient
 from immich_triage.config import TriageSettings, save_saved_config
 from immich_triage.db import BurstGroupRecord, TriageDB, utc_now_iso
 
-VALID_ACTIONS = frozenset({"keep", "quarantine", "archive", "restore", "trash"})
+VALID_ACTIONS = frozenset({"keep", "quarantine", "archive", "restore", "trash", "stack"})
+VALID_STACK_POLICIES = frozenset({"skip", "merge"})
+VALID_UNDO_ACTIONS = frozenset({"archive", "stack", "all", "auto"})
+
+_RAW_EXTENSIONS = frozenset(
+    {".dng", ".cr2", ".cr3", ".nef", ".arw", ".raf", ".orf", ".rw2", ".pef", ".srw", ".sr2", ".kdc", ".mrw", ".3fr"}
+)
 
 # Lazily created single-worker executor used only by server mode so MediaPipe stays on one thread
 # without blocking FastAPI's event loop or triggering Windows exit crashes in CLI runs.
@@ -40,12 +47,13 @@ def cleanup_pipeline_resources(*, include_mediapipe: bool = False) -> None:
     if _SCORER_EXECUTOR is not None:
         _SCORER_EXECUTOR.shutdown(wait=True)
         _SCORER_EXECUTOR = None
-    try:
-        from immich_triage.scorer import release_cached_models
+    if "immich_triage.scorer" in sys.modules:
+        try:
+            from immich_triage.scorer import release_cached_models
 
-        release_cached_models(include_mediapipe=include_mediapipe)
-    except Exception:  # noqa: BLE001
-        pass
+            release_cached_models(include_mediapipe=include_mediapipe)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 atexit.register(cleanup_pipeline_resources, include_mediapipe=True)
@@ -86,9 +94,263 @@ class ScanReport:
     staged_album_id: str | None = None
     staged_count: int = 0
     archived_count: int = 0
+    stacks_created: int = 0
+    stacks_skipped: int = 0
+    stack_skip_reasons: dict[str, int] = field(default_factory=dict)
+    stack_results: list[dict[str, Any]] = field(default_factory=list)
+    live_photo_assets: int = 0
+    live_photo_warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     burst_summaries: list[dict[str, Any]] = field(default_factory=list)
     junk_summaries: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class _StackPlan:
+    action: str  # "create" | "skip"
+    stack_asset_ids: list[str]
+    primary_asset_id: str
+    reason: str
+    superseded_stack_ids: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def _is_raw_filename(file_name: str | None) -> bool:
+    return bool(file_name and Path(file_name).suffix.lower() in _RAW_EXTENSIONS)
+
+
+def _collect_live_photo_warnings(
+    rows_by_id: dict[str, dict[str, Any]], asset_ids: list[str]
+) -> tuple[int, list[str]]:
+    count = sum(1 for aid in asset_ids if (rows_by_id.get(aid) or {}).get("live_photo_video_id"))
+    if count <= 0:
+        return 0, []
+    return (
+        count,
+        [
+            f"{count} Live Photo asset(s) have companion motion videos (livePhotoVideoId); "
+            "companion videos are preserved untouched and never passed to trash_assets."
+        ],
+    )
+
+
+async def _guard_no_live_photo_video_ids(db: TriageDB, asset_ids: list[str]) -> None:
+    parents = await db.find_live_photo_parents_for_video_ids(asset_ids)
+    if parents:
+        vid_ids = [vid for _still, vid in parents]
+        raise ValueError(
+            f"Refusing to target Live Photo companion video ID(s) directly: {vid_ids}"
+        )
+
+
+async def _prepare_stack_plan(
+    ordered_asset_ids: list[str],
+    *,
+    db: TriageDB,
+    client: ImmichClient | None,
+    on_existing_stack: str,
+    local_assets_by_id: dict[str, dict[str, Any]] | None = None,
+    local_assets_by_stack: dict[str, list[dict[str, Any]]] | None = None,
+) -> _StackPlan:
+    """Evaluate existing stack membership and guard against orphaning existing stack children."""
+    if on_existing_stack not in VALID_STACK_POLICIES:
+        raise ValueError(
+            f"Unsupported on_existing_stack policy {on_existing_stack!r}. Must be 'skip' or 'merge'."
+        )
+    if len(ordered_asset_ids) < 2:
+        raise ValueError("Stacking requires at least 2 distinct asset IDs.")
+
+    db_metas = await db.get_assets_by_ids(ordered_asset_ids)
+    meta_by_id: dict[str, dict[str, Any]] = {}
+    for aid in ordered_asset_ids:
+        merged_meta: dict[str, Any] = {}
+        if local_assets_by_id and aid in local_assets_by_id:
+            merged_meta.update(local_assets_by_id[aid])
+        if aid in db_metas:
+            merged_meta.update(db_metas[aid])
+        meta_by_id[aid] = merged_meta
+
+    existing_stack_ids = list(
+        dict.fromkeys(
+            str(meta_by_id[aid]["stack_id"])
+            for aid in ordered_asset_ids
+            if meta_by_id[aid].get("stack_id")
+        )
+    )
+    primary_candidate = ordered_asset_ids[0]
+    if not existing_stack_ids:
+        return _StackPlan(
+            action="create",
+            stack_asset_ids=list(ordered_asset_ids),
+            primary_asset_id=primary_candidate,
+            reason="clean unstacked burst",
+        )
+
+    member_metas = [meta_by_id[aid] for aid in ordered_asset_ids]
+    all_same_stack = (
+        len(existing_stack_ids) == 1
+        and all(m.get("stack_id") == existing_stack_ids[0] for m in member_metas)
+    )
+    all_winner_primary = all(m.get("stack_primary_id") == primary_candidate for m in member_metas)
+    if all_same_stack and all_winner_primary:
+        return _StackPlan(
+            action="skip",
+            stack_asset_ids=list(ordered_asset_ids),
+            primary_asset_id=primary_candidate,
+            reason="already stacked with winner on top",
+        )
+
+    db_by_stack = await db.get_assets_by_stack_ids(existing_stack_ids)
+    known_by_stack: dict[str, dict[str, dict[str, Any]]] = {}
+    for sid in existing_stack_ids:
+        combined: dict[str, dict[str, Any]] = {}
+        for row in db_by_stack.get(sid, []):
+            combined[str(row["id"])] = row
+        if local_assets_by_stack:
+            for row in local_assets_by_stack.get(sid, []):
+                combined[str(row["id"])] = row
+        for aid in ordered_asset_ids:
+            if meta_by_id[aid].get("stack_id") == sid:
+                combined[aid] = meta_by_id[aid]
+        known_by_stack[sid] = combined
+
+    ordered_set = set(ordered_asset_ids)
+    if on_existing_stack == "skip":
+        if len(existing_stack_ids) > 1:
+            reason = "differing existing stacks"
+        else:
+            only_sid = existing_stack_ids[0]
+            siblings = list(known_by_stack.get(only_sid, {}).values())
+            primary_ids = {str(s["stack_primary_id"]) for s in siblings if s.get("stack_primary_id")}
+            has_raw = any(_is_raw_filename(s.get("original_file_name")) for s in siblings)
+            foreign_primary = bool(primary_ids and not primary_ids.issubset(ordered_set))
+            if has_raw or foreign_primary:
+                reason = "existing stack (RAW+JPEG/external primary)"
+            else:
+                reason = "existing stack"
+        return _StackPlan(
+            action="skip",
+            stack_asset_ids=list(ordered_asset_ids),
+            primary_asset_id=primary_candidate,
+            reason=reason,
+        )
+
+    # on_existing_stack == "merge": resolve full stack membership before POST /stacks so no child is orphaned.
+    companion_ids: list[str] = []
+    warnings: list[str] = []
+    for sid in existing_stack_ids:
+        known_map = known_by_stack.get(sid, {})
+        resolved_ids: list[str] = []
+        verified_remote = False
+        if client is not None:
+            try:
+                remote_stack = await client.get_stack(sid)
+                remote_assets = remote_stack.get("assets") or []
+                if isinstance(remote_assets, list) and remote_assets:
+                    for item in remote_assets:
+                        if isinstance(item, dict) and item.get("id"):
+                            resolved_ids.append(str(item["id"]))
+                    remote_primary = remote_stack.get("primaryAssetId")
+                    if remote_primary and str(remote_primary) not in resolved_ids:
+                        resolved_ids.append(str(remote_primary))
+                    verified_remote = bool(resolved_ids)
+            except ImmichApiError as exc:
+                if exc.status_code not in (404, 405, 501):
+                    raise
+
+        if not verified_remote:
+            resolved_ids = list(known_map.keys())
+            primary_refs = {
+                str(m["stack_primary_id"])
+                for m in known_map.values()
+                if m.get("stack_primary_id")
+            }
+            expected_counts = [
+                int(m["stack_asset_count"])
+                for m in known_map.values()
+                if m.get("stack_asset_count") is not None
+            ]
+            max_expected = max(expected_counts, default=len(resolved_ids))
+            missing_primary = any(pid not in known_map for pid in primary_refs)
+            if missing_primary or max_expected > len(resolved_ids) or (not primary_refs and not expected_counts):
+                return _StackPlan(
+                    action="skip",
+                    stack_asset_ids=list(ordered_asset_ids),
+                    primary_asset_id=primary_candidate,
+                    reason="existing stack has unverified children (orphan guard)",
+                    warnings=[
+                        f"Skipped merging stack {sid}: could not verify all members without risk of orphaning a child asset."
+                    ],
+                )
+
+        for rid in resolved_ids:
+            if rid not in ordered_set and rid not in companion_ids:
+                companion_ids.append(rid)
+
+    merged_ids = list(dict.fromkeys([*ordered_asset_ids, *companion_ids]))
+    if companion_ids:
+        warnings.append(
+            f"Included {len(companion_ids)} companion asset(s) from existing stack(s) so no child asset is orphaned."
+        )
+    return _StackPlan(
+        action="create",
+        stack_asset_ids=merged_ids,
+        primary_asset_id=primary_candidate,
+        reason="merged existing stack(s)",
+        superseded_stack_ids=existing_stack_ids,
+        warnings=warnings,
+    )
+
+
+async def _apply_stack_plan(
+    db: TriageDB,
+    client: ImmichClient | None,
+    plan: _StackPlan,
+    *,
+    dry_run: bool,
+    executed_at: str | None = None,
+    extra_details: dict[str, Any] | None = None,
+) -> tuple[str | None, str, list[str]]:
+    """Execute or simulate one _StackPlan, persisting stack metadata and audit details."""
+    target_ids = list(plan.stack_asset_ids)
+    primary_id = target_ids[0]
+    created_sid: str | None = None
+
+    if not dry_run:
+        if client is None:
+            raise ValueError(
+                "Cannot execute remote action 'stack' without Immich URL and API key configured."
+            )
+        stack_resp = await client.create_stack(target_ids)
+        created_sid = str(stack_resp.get("id") or "").strip() or None
+        primary_id = str(stack_resp.get("primaryAssetId") or primary_id).strip() or primary_id
+        resp_assets = stack_resp.get("assets") or []
+        if isinstance(resp_assets, list):
+            for item in resp_assets:
+                if isinstance(item, dict) and item.get("id"):
+                    rid = str(item["id"]).strip()
+                    if rid and rid not in target_ids:
+                        target_ids.append(rid)
+
+    details: dict[str, Any] = {
+        **(extra_details or {}),
+        "primary_asset_id": primary_id,
+        "stack_asset_ids": target_ids,
+    }
+    superseded = [sid for sid in plan.superseded_stack_ids if sid and sid != created_sid]
+    if superseded:
+        details["superseded_stack_ids"] = superseded
+    if created_sid:
+        details["stack_id"] = created_sid
+
+    await db.record_actions(
+        target_ids,
+        "stack",
+        dry_run=dry_run,
+        executed_at=executed_at,
+        details=details,
+    )
+    return created_sid, primary_id, target_ids
 
 
 def _safe_thumb_path(thumbs_dir: Path, asset_id: str) -> Path:
@@ -243,12 +505,25 @@ async def run_scan(
     rescan: bool = False,
     stage_album: bool = False,
     archive_losers: bool = False,
+    stack_bursts: bool = False,
+    on_existing_stack: str = "skip",
     include_archived: bool = False,
+    with_stacked: bool = False,
     use_executor: bool = False,
     progress_cb: Callable[[str], None] | None = None,
     client_override: ImmichClient | None = None,
 ) -> ScanReport:
     """Pull photo metadata from Immich, score deltas on GPU, cluster bursts, and persist state."""
+    if on_existing_stack not in VALID_STACK_POLICIES:
+        raise ValueError(
+            f"Unsupported --on-existing-stack policy {on_existing_stack!r}. Must be 'skip' or 'merge'."
+        )
+    if stack_bursts and archive_losers:
+        raise ValueError(
+            "Cannot combine --stack-bursts and --archive-losers in one scan: choose "
+            "--stack-bursts to keep burst losers stacked non-destructively under KEEP #1, "
+            "or --archive-losers to move them to Archive."
+        )
     os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
     run_id = str(uuid.uuid4())
     started_at = utc_now_iso()
@@ -275,7 +550,9 @@ async def run_scan(
         try:
             _emit("Fetching image metadata and duplicate groups from Immich...")
             assets = await client.list_image_assets(
-                limit=limit, include_archived=include_archived
+                limit=limit,
+                include_archived=include_archived,
+                with_stacked=with_stacked,
             )
             duplicates: list[DuplicateGroup] = await client.get_duplicates(
                 include_archived=include_archived
@@ -286,16 +563,56 @@ async def run_scan(
 
             # Ensure duplicate-cluster IMAGE assets outside a paginated limit are also present.
             known_ids = {a.id for a in assets}
+            stacked_sync_updates: list[tuple[str, str, str | None, int]] = []
             if limit is None:
                 for grp in duplicates:
                     for dup_asset in grp.assets:
                         if dup_asset.id not in known_ids and dup_asset.type == "IMAGE":
                             assets.append(dup_asset)
                             known_ids.add(dup_asset.id)
+                stale_candidates = set(
+                    await db.get_missing_active_asset_ids(
+                        known_ids, include_archived=include_archived
+                    )
+                )
+                # Immich hides non-primary stacked children when withStacked=false; verify via /stacks
+                # so active stacked children are not falsely marked remote_inactive on incremental scans.
+                if stale_candidates and not with_stacked:
+                    try:
+                        remote_stacks = await client.search_stacks()
+                    except ImmichApiError as exc:
+                        if exc.status_code not in (404, 405, 501):
+                            raise
+                        remote_stacks = []
+                    for stk in remote_stacks:
+                        sid = str(stk.get("id") or "").strip()
+                        raw_pid = stk.get("primaryAssetId")
+                        pid = str(raw_pid).strip() or None if raw_pid else None
+                        stk_assets = stk.get("assets") or []
+                        stk_count = len(stk_assets) if isinstance(stk_assets, list) else None
+                        for raw_item in stk_assets if isinstance(stk_assets, list) else []:
+                            accepted = client.accept_triage_asset(
+                                raw_item, include_archived=include_archived
+                            )
+                            if accepted is not None and accepted.id in stale_candidates:
+                                known_ids.add(accepted.id)
+                                effective_sid = sid or accepted.stack_id or ""
+                                effective_pid = pid or accepted.stack_primary_id
+                                if effective_sid:
+                                    stacked_sync_updates.append(
+                                        (accepted.id, effective_sid, effective_pid, stk_count or 1)
+                                    )
                 await db.sync_missing_assets_visibility(known_ids, include_archived=include_archived)
 
             checkpoints = {} if rescan else await db.get_cached_checkpoints()
             await db.upsert_assets(assets)
+            if stacked_sync_updates:
+                sync_ts = utc_now_iso()
+                for aid, sid, pid, cnt in stacked_sync_updates:
+                    await db.update_assets_stack(
+                        [aid], sid, pid, cnt, last_scanned_at=sync_ts, commit=False
+                    )
+                await db.conn.commit()
 
             to_score: list[ImmichAsset] = []
             cached_skipped = 0
@@ -381,9 +698,10 @@ async def run_scan(
                 clip_threshold=settings.burst_clip_threshold,
             )
             groups = await db.replace_burst_groups(groups)
+            active_groups = [g for g in groups if not g.dismissed]
 
             loser_ids = [
-                m.asset_id for g in groups for m in g.members if not m.is_winner
+                m.asset_id for g in active_groups for m in g.members if not m.is_winner
             ]
             junk_rows = [r for r in scored_rows if r.get("junk_category")]
             junk_by_cat: dict[str, int] = {}
@@ -394,6 +712,16 @@ async def run_scan(
             staged_album_id: str | None = None
             staged_count = 0
             archived_count = 0
+            stacks_created = 0
+            stacks_skipped = 0
+            stack_skip_reasons: dict[str, int] = {}
+            stack_results: list[dict[str, Any]] = []
+            live_photo_warnings: list[str] = []
+
+            asset_lookup = {str(r["id"]): r for r in scored_rows}
+            live_photo_assets = sum(
+                1 for r in scored_rows if r.get("live_photo_video_id")
+            )
 
             if stage_album:
                 stage_targets = list(dict.fromkeys([*loser_ids, *(str(r["id"]) for r in junk_rows)]))
@@ -420,11 +748,93 @@ async def run_scan(
 
             if archive_losers and loser_ids:
                 archived_count = len(loser_ids)
+                _, lp_warns = _collect_live_photo_warnings(asset_lookup, loser_ids)
+                live_photo_warnings.extend(lp_warns)
                 if not dry_run:
                     await client.archive_assets(loser_ids)
                     await db.record_actions(loser_ids, "archive", dry_run=False)
                 else:
                     await db.record_actions(loser_ids, "archive", dry_run=True)
+
+            if stack_bursts and active_groups:
+                local_by_stack: dict[str, list[dict[str, Any]]] = {}
+                for row in scored_rows:
+                    sid = row.get("stack_id")
+                    if sid:
+                        local_by_stack.setdefault(str(sid), []).append(row)
+
+                stack_batch_ts = utc_now_iso()
+                touched_lp_ids: list[str] = []
+                for g in active_groups:
+                    ordered_ids = [
+                        g.winner_asset_id,
+                        *(m.asset_id for m in g.members if m.asset_id != g.winner_asset_id),
+                    ]
+                    plan = await _prepare_stack_plan(
+                        ordered_ids,
+                        db=db,
+                        client=client,
+                        on_existing_stack=on_existing_stack,
+                        local_assets_by_id=asset_lookup,
+                        local_assets_by_stack=local_by_stack,
+                    )
+                    if plan.warnings:
+                        live_photo_warnings.extend(plan.warnings)
+                    if plan.action == "skip":
+                        stacks_skipped += 1
+                        stack_skip_reasons[plan.reason] = stack_skip_reasons.get(plan.reason, 0) + 1
+                        stack_results.append(
+                            {
+                                "group_id": g.group_id,
+                                "status": "skipped",
+                                "stack_id": None,
+                                "primary_asset_id": ordered_ids[0],
+                                "asset_ids": ordered_ids,
+                                "reason": plan.reason,
+                            }
+                        )
+                        continue
+
+                    touched_lp_ids.extend(plan.stack_asset_ids)
+                    created_sid, primary_id, effective_ids = await _apply_stack_plan(
+                        db,
+                        client,
+                        plan,
+                        dry_run=dry_run,
+                        executed_at=stack_batch_ts,
+                        extra_details={
+                            "group_id": g.group_id,
+                            "run_id": run_id,
+                            "on_existing_stack": on_existing_stack,
+                        },
+                    )
+                    if not dry_run:
+                        for aid in effective_ids:
+                            if aid in asset_lookup:
+                                asset_lookup[aid]["stack_id"] = created_sid
+                                asset_lookup[aid]["stack_primary_id"] = primary_id
+                                asset_lookup[aid]["stack_asset_count"] = len(effective_ids)
+                                if created_sid:
+                                    local_by_stack.setdefault(created_sid, []).append(
+                                        asset_lookup[aid]
+                                    )
+                    stacks_created += 1
+                    stack_results.append(
+                        {
+                            "group_id": g.group_id,
+                            "status": "would_create" if dry_run else "created",
+                            "stack_id": created_sid,
+                            "primary_asset_id": primary_id,
+                            "asset_ids": effective_ids,
+                            "reason": plan.reason,
+                        }
+                    )
+
+                if touched_lp_ids:
+                    _, lp_warns = _collect_live_photo_warnings(
+                        asset_lookup, list(dict.fromkeys(touched_lp_ids))
+                    )
+                    live_photo_warnings.extend(lp_warns)
 
             finished_at = utc_now_iso()
             await db.record_scan_run(
@@ -434,13 +844,12 @@ async def run_scan(
                 total_images=len(assets),
                 newly_scored=newly_scored,
                 cached_skipped=cached_skipped,
-                burst_groups_count=len(groups),
+                burst_groups_count=len(active_groups),
                 junk_flagged_count=len(junk_rows),
                 status="completed",
                 error_message="; ".join(errors[:5]) if errors else None,
             )
 
-            asset_lookup = {str(r["id"]): r for r in scored_rows}
             burst_summaries = [
                 {
                     "group_id": g.group_id,
@@ -454,11 +863,14 @@ async def run_scan(
                             "is_winner": m.is_winner,
                             "reasons": m.reasons,
                             "file_name": asset_lookup.get(m.asset_id, {}).get("original_file_name"),
+                            "live_photo_video_id": asset_lookup.get(m.asset_id, {}).get("live_photo_video_id"),
+                            "stack_id": asset_lookup.get(m.asset_id, {}).get("stack_id"),
+                            "stack_primary_id": asset_lookup.get(m.asset_id, {}).get("stack_primary_id"),
                         }
                         for m in g.members
                     ],
                 }
-                for g in groups
+                for g in active_groups
             ]
             junk_summaries = [
                 {
@@ -482,7 +894,7 @@ async def run_scan(
                 cached_skipped=cached_skipped,
                 fetch_errors=fetch_errors,
                 decode_errors=decode_errors,
-                burst_groups=len(groups),
+                burst_groups=len(active_groups),
                 burst_losers=len(loser_ids),
                 junk_flagged=len(junk_rows),
                 junk_by_category=junk_by_cat,
@@ -490,6 +902,12 @@ async def run_scan(
                 staged_album_id=staged_album_id,
                 staged_count=staged_count,
                 archived_count=archived_count,
+                stacks_created=stacks_created,
+                stacks_skipped=stacks_skipped,
+                stack_skip_reasons=stack_skip_reasons,
+                stack_results=stack_results,
+                live_photo_assets=live_photo_assets,
+                live_photo_warnings=list(dict.fromkeys(live_photo_warnings)),
                 errors=errors,
                 burst_summaries=burst_summaries,
                 junk_summaries=junk_summaries,
@@ -522,8 +940,9 @@ async def execute_triage_action(
     album_name: str = "Triage: Review",
     dry_run: bool = False,
     confirm_trash: bool = False,
+    on_existing_stack: str = "merge",
 ) -> dict[str, Any]:
-    """Apply a user triage decision (keep, quarantine, archive, restore, trash) safely."""
+    """Apply a user triage decision (keep, quarantine, archive, restore, trash, stack) safely."""
     clean_ids = list(dict.fromkeys(str(aid).strip() for aid in asset_ids if str(aid).strip()))
     if not clean_ids:
         raise ValueError("No asset IDs provided for action.")
@@ -532,7 +951,73 @@ async def execute_triage_action(
     if action == "trash" and not confirm_trash:
         raise ValueError("Moving assets to Immich Trash requires explicit confirm_trash=True.")
 
+    await _guard_no_live_photo_video_ids(db, clean_ids)
+    rows_by_id = await db.get_assets_by_ids(clean_ids)
+    if client is not None:
+        client.register_live_photo_video_ids(
+            [str(row["live_photo_video_id"]) for row in rows_by_id.values() if row.get("live_photo_video_id")]
+        )
+    lp_count, warnings = _collect_live_photo_warnings(rows_by_id, clean_ids)
+
+    if action == "stack":
+        if len(clean_ids) < 2:
+            raise ValueError("Stacking requires at least 2 distinct asset IDs.")
+        plan = await _prepare_stack_plan(
+            clean_ids,
+            db=db,
+            client=client,
+            on_existing_stack=on_existing_stack,
+            local_assets_by_id=rows_by_id,
+        )
+        warnings.extend(plan.warnings)
+        if plan.action == "skip":
+            if "orphan guard" in plan.reason:
+                raise ValueError(f"Refusing to stack: {plan.reason}.")
+            existing_sid = str((rows_by_id.get(clean_ids[0]) or {}).get("stack_id") or "") or None
+            return {
+                "action": "stack",
+                "count": len(clean_ids),
+                "asset_ids": clean_ids,
+                "primary_asset_id": clean_ids[0],
+                "stack_id": existing_sid,
+                "album_id": None,
+                "dry_run": dry_run,
+                "skipped": True,
+                "reason": plan.reason,
+                "live_photo_companion_count": lp_count,
+                "warnings": list(dict.fromkeys(warnings)),
+            }
+
+        extra: dict[str, Any] = {"asset_ids": clean_ids}
+        if lp_count:
+            extra["live_photo_companion_count"] = lp_count
+        created_stack_id, primary_id, target_ids = await _apply_stack_plan(
+            db,
+            client,
+            plan,
+            dry_run=dry_run,
+            extra_details=extra,
+        )
+        return {
+            "action": "stack",
+            "count": len(target_ids),
+            "asset_ids": target_ids,
+            "primary_asset_id": primary_id,
+            "stack_id": created_stack_id,
+            "album_id": None,
+            "dry_run": dry_run,
+            "live_photo_companion_count": lp_count,
+            "warnings": list(dict.fromkeys(warnings)),
+        }
+
     album_id: str | None = None
+    if action in ("archive", "trash"):
+        stacked_hits = sum(1 for aid in clean_ids if (rows_by_id.get(aid) or {}).get("stack_id"))
+        if stacked_hits > 0:
+            warnings.append(
+                f"{stacked_hits} selected asset(s) belong to an existing Immich stack; "
+                "sibling stack members are left untouched."
+            )
     if not dry_run and action != "keep":
         if client is None:
             raise ValueError(
@@ -548,18 +1033,143 @@ async def execute_triage_action(
         elif action == "trash":
             await client.trash_assets(clean_ids, confirm=True)
 
+    action_details: dict[str, Any] | None = None
+    if action == "quarantine" or lp_count:
+        action_details = {}
+        if action == "quarantine":
+            action_details["album_name"] = album_name
+        if lp_count:
+            action_details["live_photo_companion_count"] = lp_count
     await db.record_actions(
         clean_ids,
         action,
         album_id=album_id,
         dry_run=dry_run,
-        details={"album_name": album_name} if action == "quarantine" else None,
+        details=action_details,
     )
     return {
         "action": action,
         "count": len(clean_ids),
         "asset_ids": clean_ids,
         "album_id": album_id,
+        "dry_run": dry_run,
+        "live_photo_companion_count": lp_count,
+        "warnings": list(dict.fromkeys(warnings)),
+    }
+
+
+def _empty_undo_result(action: str, dry_run: bool) -> dict[str, Any]:
+    return {
+        "undone": False,
+        "action": action,
+        "count": 0,
+        "batch_timestamp": None,
+        "asset_ids": [],
+        "restored_count": 0,
+        "archive_asset_ids": [],
+        "archive_batch_timestamp": None,
+        "stacks_deleted": 0,
+        "stack_ids": [],
+        "stack_asset_ids": [],
+        "stack_batch_timestamp": None,
+        "dry_run": dry_run,
+    }
+
+
+async def undo_last_action(
+    settings: TriageSettings,
+    *,
+    action: str = "auto",
+    dry_run: bool = False,
+    client_override: ImmichClient | None = None,
+) -> dict[str, Any]:
+    """Roll back the most recent live archive and/or stack batch cleanly."""
+    if action not in VALID_UNDO_ACTIONS:
+        raise ValueError(
+            f"Unsupported undo action {action!r}. Must be one of {sorted(VALID_UNDO_ACTIONS)}."
+        )
+    if not settings.db_path.exists():
+        return _empty_undo_result(action, dry_run)
+
+    async with TriageDB(settings.db_path) as db:
+        archive_batch = (
+            await db.get_latest_undoable_batch()
+            if action in ("archive", "all", "auto")
+            else None
+        )
+        stack_batch = (
+            await db.get_latest_undoable_stack_batch()
+            if action in ("stack", "all", "auto")
+            else None
+        )
+
+        if action == "auto" and archive_batch is not None and stack_batch is not None:
+            if stack_batch[0] > archive_batch[0]:
+                archive_batch = None
+            elif archive_batch[0] > stack_batch[0]:
+                stack_batch = None
+
+        if archive_batch is None and stack_batch is None:
+            return _empty_undo_result(action, dry_run)
+
+        archive_ts: str | None = None
+        archive_ids: list[str] = []
+        stack_ts: str | None = None
+        stack_ids: list[str] = []
+        stack_asset_ids: list[str] = []
+
+        owns_client = client_override is None and not dry_run
+        client = client_override
+        if owns_client:
+            client = ImmichClient(settings.immich_url, settings.api_key)
+        try:
+            if archive_batch is not None:
+                archive_ts, archive_ids = archive_batch
+                await execute_triage_action(
+                    db,
+                    client,
+                    asset_ids=archive_ids,
+                    action="restore",
+                    album_name=settings.review_album_name,
+                    dry_run=dry_run,
+                )
+            if stack_batch is not None:
+                stack_ts, stack_ids, stack_asset_ids = stack_batch
+                if not dry_run:
+                    if client is None:
+                        raise ValueError(
+                            "Cannot undo live stacks without Immich URL and API key configured."
+                        )
+                    await client.delete_stacks(stack_ids)
+                await db.record_actions(
+                    stack_asset_ids,
+                    "unstack",
+                    dry_run=dry_run,
+                    details={"stack_ids": stack_ids, "undone_batch": stack_ts},
+                )
+        finally:
+            if owns_client and client is not None:
+                await client.close()
+
+    effective_action = (
+        "all"
+        if (archive_batch is not None and stack_batch is not None)
+        else ("stack" if stack_batch is not None else "archive")
+    )
+    combined_assets = list(dict.fromkeys([*archive_ids, *stack_asset_ids]))
+    return {
+        "undone": True,
+        "action": effective_action,
+        "count": len(combined_assets),
+        "batch_timestamp": archive_ts or stack_ts,
+        "asset_ids": combined_assets,
+        "restored_count": len(archive_ids),
+        "archive_asset_ids": archive_ids,
+        "archive_batch_timestamp": archive_ts,
+        "stacks_deleted": len(stack_ids),
+        "stack_ids": stack_ids,
+        "stack_asset_ids": stack_asset_ids,
+        "stack_batch_timestamp": stack_ts,
         "dry_run": dry_run,
     }
 
@@ -568,53 +1178,16 @@ async def undo_last_archive(
     settings: TriageSettings,
     *,
     dry_run: bool = False,
+    action: str = "archive",
     client_override: ImmichClient | None = None,
 ) -> dict[str, Any]:
-    """Restore the most recent live archive batch back to the Immich timeline."""
-    if not settings.db_path.exists():
-        return {
-            "undone": False,
-            "count": 0,
-            "batch_timestamp": None,
-            "asset_ids": [],
-            "dry_run": dry_run,
-        }
-
-    async with TriageDB(settings.db_path) as db:
-        batch = await db.get_latest_undoable_batch()
-        if batch is None:
-            return {
-                "undone": False,
-                "count": 0,
-                "batch_timestamp": None,
-                "asset_ids": [],
-                "dry_run": dry_run,
-            }
-        batch_ts, asset_ids = batch
-        owns_client = client_override is None and not dry_run
-        client = client_override
-        if owns_client:
-            client = ImmichClient(settings.immich_url, settings.api_key)
-        try:
-            await execute_triage_action(
-                db,
-                client,
-                asset_ids=asset_ids,
-                action="restore",
-                album_name=settings.review_album_name,
-                dry_run=dry_run,
-            )
-        finally:
-            if owns_client and client is not None:
-                await client.close()
-
-    return {
-        "undone": True,
-        "count": len(asset_ids),
-        "batch_timestamp": batch_ts,
-        "asset_ids": asset_ids,
-        "dry_run": dry_run,
-    }
+    """Restore the most recent live archive batch (or stack batch when action='stack'/'all')."""
+    return await undo_last_action(
+        settings,
+        action=action,
+        dry_run=dry_run,
+        client_override=client_override,
+    )
 
 
 def _sweep_threshold(

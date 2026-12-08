@@ -93,6 +93,10 @@ class ImmichAsset:
     checksum: str | None = None
     width: int | None = None
     height: int | None = None
+    live_photo_video_id: str | None = None
+    stack_id: str | None = None
+    stack_primary_id: str | None = None
+    stack_asset_count: int | None = None
     exif_info: ExifInfo = field(default_factory=ExifInfo)
     raw: dict[str, Any] = field(default_factory=dict)
 
@@ -102,6 +106,26 @@ class ImmichAsset:
         width = _as_int(payload.get("width")) or exif.exif_image_width
         height = _as_int(payload.get("height")) or exif.exif_image_height
         visibility = str(payload.get("visibility") or ("archive" if payload.get("isArchived") else "timeline"))
+        raw_lpv = payload.get("livePhotoVideoId")
+        live_photo_video_id = str(raw_lpv).strip() or None if raw_lpv else None
+
+        stack_obj = payload.get("stack")
+        stack_id: str | None = None
+        stack_primary_id: str | None = None
+        stack_asset_count: int | None = None
+        if isinstance(stack_obj, dict):
+            raw_sid = stack_obj.get("id")
+            raw_pid = stack_obj.get("primaryAssetId")
+            stack_id = str(raw_sid).strip() or None if raw_sid else None
+            stack_primary_id = str(raw_pid).strip() or None if raw_pid else None
+            stack_asset_count = _as_int(stack_obj.get("assetCount"))
+        if stack_id is None and payload.get("stackId"):
+            stack_id = str(payload["stackId"]).strip() or None
+        if stack_primary_id is None and payload.get("stackPrimaryAssetId"):
+            stack_primary_id = str(payload["stackPrimaryAssetId"]).strip() or None
+        if stack_primary_id is None and payload.get("stackParentId"):
+            stack_primary_id = str(payload["stackParentId"]).strip() or None
+
         return cls(
             id=str(payload["id"]),
             type=str(payload.get("type") or "OTHER").upper(),
@@ -124,6 +148,10 @@ class ImmichAsset:
             checksum=payload.get("checksum"),
             width=width,
             height=height,
+            live_photo_video_id=live_photo_video_id,
+            stack_id=stack_id,
+            stack_primary_id=stack_primary_id,
+            stack_asset_count=stack_asset_count,
             exif_info=exif,
             raw=payload,
         )
@@ -219,6 +247,8 @@ class ImmichClient:
                 "Immich API key is not configured. Pass --api-key or set IMMICH_API_KEY."
             )
         self._max_retries = max(0, max_retries)
+        self._known_live_photo_video_ids: set[str] = set()
+        self._asset_update_method: str = "PATCH"
         self._client = httpx.AsyncClient(
             base_url=self.api_base,
             headers={
@@ -276,7 +306,7 @@ class ImmichClient:
                 raise ImmichAuthError(
                     f"Immich rejected the API key ({response.status_code}) on {method} {path}: {detail}. "
                     "Verify X-Api-Key permissions (asset.read, asset.update, asset.view, "
-                    "duplicate.read, album.create, albumAsset.create)."
+                    "duplicate.read, album.create, albumAsset.create, stack.read, stack.create, stack.delete)."
                 )
 
             if response.status_code == 429:
@@ -327,6 +357,7 @@ class ImmichClient:
         page_size: int = 250,
         with_exif: bool = True,
         include_archived: bool = False,
+        with_stacked: bool = False,
     ) -> list[ImmichAsset]:
         """Paginate POST /search/metadata across both v2 flat and v3.2+ filter schemas."""
         collected: list[ImmichAsset] = []
@@ -346,6 +377,8 @@ class ImmichClient:
                     "withExif": with_exif,
                     "size": effective_size,
                 }
+                if with_stacked:
+                    payload["withStacked"] = True
                 if cursor is not None:
                     payload["cursor"] = cursor
             else:
@@ -356,6 +389,8 @@ class ImmichClient:
                     "page": page,
                     **flat_fields,
                 }
+                if with_stacked:
+                    payload["withStacked"] = True
                 if not include_archived:
                     payload["visibility"] = "timeline"
 
@@ -383,13 +418,8 @@ class ImmichClient:
                 break
 
             for item in raw_items:
-                asset = ImmichAsset.from_api(item)
-                # Guard client-side so videos, trashed, or locked/hidden assets never enter photo triage.
-                if asset.type != "IMAGE" or asset.is_trashed:
-                    continue
-                if not include_archived and (asset.is_archived or asset.visibility != "timeline"):
-                    continue
-                if include_archived and asset.visibility in ("hidden", "locked"):
+                asset = self.accept_triage_asset(item, include_archived=include_archived)
+                if asset is None:
                     continue
                 collected.append(asset)
                 if limit is not None and len(collected) >= limit:
@@ -415,12 +445,30 @@ class ImmichClient:
 
         return collected
 
+    def accept_triage_asset(
+        self, raw_asset: Any, *, include_archived: bool
+    ) -> ImmichAsset | None:
+        """Parse an API asset, track Live Photo video IDs, and keep non-trashed IMAGE assets only."""
+        if not isinstance(raw_asset, dict) or not raw_asset.get("id"):
+            return None
+        asset = ImmichAsset.from_api(raw_asset)
+        if asset.live_photo_video_id:
+            self._known_live_photo_video_ids.add(asset.live_photo_video_id)
+        if asset.type != "IMAGE" or asset.is_trashed:
+            return None
+        if not include_archived and (asset.is_archived or asset.visibility != "timeline"):
+            return None
+        if include_archived and asset.visibility in ("hidden", "locked"):
+            return None
+        return asset
+
     async def list_image_assets(
         self,
         *,
         limit: int | None = None,
         page_size: int = 250,
         include_archived: bool = False,
+        with_stacked: bool = False,
     ) -> list[ImmichAsset]:
         """Pull photo-only metadata via POST /search/metadata, supporting v2 and v3.2+ schemas."""
         return await self._search_metadata_paginated(
@@ -430,6 +478,7 @@ class ImmichClient:
             page_size=page_size,
             with_exif=True,
             include_archived=include_archived,
+            with_stacked=with_stacked,
         )
 
     async def list_album_asset_ids(
@@ -458,14 +507,9 @@ class ImmichClient:
             raw_assets = entry.get("assets") or []
             images: list[ImmichAsset] = []
             for raw_asset in raw_assets:
-                asset = ImmichAsset.from_api(raw_asset)
-                if asset.type != "IMAGE" or asset.is_trashed:
-                    continue
-                if not include_archived and (asset.is_archived or asset.visibility != "timeline"):
-                    continue
-                if include_archived and asset.visibility in ("hidden", "locked"):
-                    continue
-                images.append(asset)
+                asset = self.accept_triage_asset(raw_asset, include_archived=include_archived)
+                if asset is not None:
+                    images.append(asset)
             if len(images) < 2:
                 continue
             suggested = [str(x) for x in (entry.get("suggestedKeepAssetIds") or [])]
@@ -582,16 +626,109 @@ class ImmichClient:
         return existing
 
     async def archive_assets(self, asset_ids: list[str]) -> int:
-        return await self._bulk_asset_request("PUT", asset_ids, {"visibility": "archive"})
+        return await self._bulk_asset_update(asset_ids, {"visibility": "archive"})
 
     async def restore_assets(self, asset_ids: list[str]) -> int:
-        return await self._bulk_asset_request("PUT", asset_ids, {"visibility": "timeline"})
+        return await self._bulk_asset_update(asset_ids, {"visibility": "timeline"})
+
+    async def _bulk_asset_update(self, asset_ids: list[str], extra: dict[str, Any]) -> int:
+        """Update assets via PATCH /assets (Immich v3/v4+), falling back to PUT on v1/v2 servers."""
+        if not asset_ids:
+            return 0
+        for chunk in _chunked(asset_ids):
+            try:
+                await self._request(self._asset_update_method, "/assets", json={"ids": chunk, **extra})
+            except ImmichApiError as exc:
+                if self._asset_update_method == "PATCH" and exc.status_code in (404, 405):
+                    self._asset_update_method = "PUT"
+                    await self._request("PUT", "/assets", json={"ids": chunk, **extra})
+                else:
+                    raise
+        return len(asset_ids)
+
+    def register_live_photo_video_ids(self, video_ids: list[str] | set[str]) -> None:
+        """Record known Live Photo companion video IDs so trash_assets refuses them offline too."""
+        for vid in video_ids:
+            cleaned = str(vid).strip()
+            if cleaned:
+                self._known_live_photo_video_ids.add(cleaned)
 
     async def trash_assets(self, asset_ids: list[str], *, confirm: bool = False) -> int:
         """Move assets to Immich Trash (force=False). Requires explicit confirm=True."""
         if not confirm:
             raise ValueError("Refusing to trash assets without confirm=True.")
+        companion_hits = [aid for aid in asset_ids if aid in self._known_live_photo_video_ids]
+        if companion_hits:
+            raise ValueError(
+                f"Refusing to pass Live Photo companion video ID(s) into trash_assets: {companion_hits}"
+            )
         return await self._bulk_asset_request("DELETE", asset_ids, {"force": False})
+
+    async def search_stacks(
+        self, *, primary_asset_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Retrieve stacks via GET /stacks, optionally filtered by primaryAssetId."""
+        params = {"primaryAssetId": primary_asset_id.strip()} if primary_asset_id else None
+        resp = await self._request("GET", "/stacks", params=params)
+        data = _parse_json_value(resp, "GET /stacks")
+        if not isinstance(data, list):
+            raise ImmichApiError(502, "Unexpected GET /stacks response: expected a JSON array.")
+        return [item for item in data if isinstance(item, dict)]
+
+    async def create_stack(self, asset_ids: list[str]) -> dict[str, Any]:
+        """Create a native Immich stack via POST /stacks with assetIds[0] as primaryAssetId."""
+        ordered = list(dict.fromkeys(str(aid).strip() for aid in asset_ids if str(aid).strip()))
+        if len(ordered) < 2:
+            raise ValueError(
+                f"Creating a stack requires at least 2 distinct asset IDs (got {len(ordered)})."
+            )
+        resp = await self._request("POST", "/stacks", json={"assetIds": ordered})
+        return _parse_json_dict(resp, "POST /stacks")
+
+    async def get_stack(self, stack_id: str) -> dict[str, Any]:
+        """Fetch stack membership and primaryAssetId via GET /stacks/{id}."""
+        cleaned = stack_id.strip()
+        if not cleaned:
+            raise ValueError("stack_id must not be empty.")
+        resp = await self._request("GET", f"/stacks/{cleaned}")
+        return _parse_json_dict(resp, f"GET /stacks/{cleaned}")
+
+    async def update_stack(self, stack_id: str, *, primary_asset_id: str) -> dict[str, Any]:
+        """Update an existing stack's primaryAssetId via PATCH /stacks/{id}."""
+        cleaned_sid = stack_id.strip()
+        cleaned_pid = primary_asset_id.strip()
+        if not cleaned_sid or not cleaned_pid:
+            raise ValueError("stack_id and primary_asset_id must not be empty.")
+        resp = await self._request(
+            "PATCH", f"/stacks/{cleaned_sid}", json={"primaryAssetId": cleaned_pid}
+        )
+        return _parse_json_dict(resp, f"PATCH /stacks/{cleaned_sid}")
+
+    async def delete_stack(self, stack_id: str) -> None:
+        """Delete one Immich stack via DELETE /stacks/{id} without removing underlying assets."""
+        cleaned = stack_id.strip()
+        if not cleaned:
+            raise ValueError("stack_id must not be empty.")
+        await self._request("DELETE", f"/stacks/{cleaned}")
+
+    async def delete_stacks(self, stack_ids: list[str]) -> int:
+        """Bulk delete Immich stacks via DELETE /stacks, falling back per ID if 404/405."""
+        cleaned = list(dict.fromkeys(str(sid).strip() for sid in stack_ids if str(sid).strip()))
+        if not cleaned:
+            return 0
+        for chunk in _chunked(cleaned):
+            try:
+                await self._request("DELETE", "/stacks", json={"ids": chunk})
+            except ImmichApiError as exc:
+                if exc.status_code not in (404, 405):
+                    raise
+                for sid in chunk:
+                    try:
+                        await self.delete_stack(sid)
+                    except ImmichApiError as single_exc:
+                        if single_exc.status_code != 404:
+                            raise
+        return len(cleaned)
 
     async def _bulk_asset_request(
         self, method: str, asset_ids: list[str], extra: dict[str, Any]

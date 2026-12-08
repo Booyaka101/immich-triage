@@ -249,8 +249,12 @@ def make_immich_asset_dto(
     visibility: str = "timeline",
     is_favorite: bool = False,
     duplicate_id: str | None = None,
+    live_photo_video_id: str | None = None,
+    stack_id: str | None = None,
+    stack_primary_id: str | None = None,
+    stack_asset_count: int | None = None,
 ) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         "id": asset_id,
         "type": asset_type,
         "originalFileName": file_name,
@@ -263,6 +267,7 @@ def make_immich_asset_dto(
         "isFavorite": is_favorite,
         "isTrashed": False,
         "duplicateId": duplicate_id,
+        "livePhotoVideoId": live_photo_video_id,
         "checksum": f"sha1-{asset_id}",
         "width": width,
         "height": height,
@@ -275,3 +280,12 @@ def make_immich_asset_dto(
             "fileSizeInByte": file_size,
         },
     }
+    if stack_id is not None:
+        stack_obj: dict[str, Any] = {
+            "id": stack_id,
+            "primaryAssetId": stack_primary_id or asset_id,
+        }
+        if stack_asset_count is not None:
+            stack_obj["assetCount"] = stack_asset_count
+        payload["stack"] = stack_obj
+    return payload

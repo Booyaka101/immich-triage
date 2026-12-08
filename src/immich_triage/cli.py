@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sqlite3
 import sys
 import webbrowser
 from dataclasses import asdict
@@ -14,7 +15,7 @@ from typing import Annotated, Any
 import typer
 
 from immich_triage import __version__
-from immich_triage.client import ImmichClient, ImmichError
+from immich_triage.client import ImmichClient, ImmichError, normalize_api_base_url
 from immich_triage.config import resolve_settings
 from immich_triage.db import TriageDB
 
@@ -236,8 +237,29 @@ def scan(
         bool,
         typer.Option("--archive-losers", help="Move burst losers to Immich Archive (visibility=archive)."),
     ] = False,
+    stack_bursts: Annotated[
+        bool,
+        typer.Option(
+            "--stack-bursts",
+            help="Group each burst into a native Immich Stack with KEEP #1 as primaryAssetId.",
+        ),
+    ] = False,
+    on_existing_stack: Annotated[
+        str,
+        typer.Option(
+            "--on-existing-stack",
+            help="Policy when burst members already belong to a stack: skip or merge.",
+        ),
+    ] = "skip",
     include_archived: Annotated[
         bool, typer.Option("--include-archived", help="Include already-archived photos in scan.")
+    ] = False,
+    with_stacked: Annotated[
+        bool,
+        typer.Option(
+            "--with-stacked",
+            help="Request non-primary stacked child assets from Immich metadata search too.",
+        ),
     ] = False,
     album_name: Annotated[
         str | None, typer.Option("--album-name", help="Target review album name.")
@@ -313,11 +335,14 @@ def scan(
                 rescan=rescan,
                 stage_album=stage_album,
                 archive_losers=archive_losers,
+                stack_bursts=stack_bursts,
+                on_existing_stack=on_existing_stack.strip().lower(),
                 include_archived=include_archived,
+                with_stacked=with_stacked,
                 progress_cb=_progress,
             )
         )
-    except (ImmichError, RuntimeError, ValueError, OSError) as exc:
+    except (ImmichError, RuntimeError, ValueError, OSError, sqlite3.Error) as exc:
         if json_out:
             typer.echo(json.dumps({"error": str(exc)}))
         else:
@@ -343,6 +368,22 @@ def scan(
     if archive_losers:
         verb = "Would archive" if report.dry_run else "Archived"
         typer.echo(f"{verb} {report.archived_count} burst loser(s).")
+    if stack_bursts:
+        verb = "would be created" if report.dry_run else "created"
+        if report.stacks_skipped > 0:
+            if len(report.stack_skip_reasons) == 1:
+                only_reason = next(iter(report.stack_skip_reasons))
+                skip_detail = f"{report.stacks_skipped} skipped ({only_reason})"
+            else:
+                reason_summary = ", ".join(
+                    f"{cnt} {rsn}" for rsn, cnt in report.stack_skip_reasons.items()
+                )
+                skip_detail = f"{report.stacks_skipped} skipped ({reason_summary})"
+        else:
+            skip_detail = "0 skipped"
+        typer.echo(f"Stacks: {report.stacks_created} {verb} (winner promoted), {skip_detail}")
+    for note in report.live_photo_warnings:
+        typer.echo(f"Note: {note}")
 
     if report.burst_summaries:
         typer.echo("\nBurst Rankings:")
@@ -351,9 +392,19 @@ def scan(
             for m in b["members"]:
                 tag = "KEEP #1" if m["is_winner"] else f"#{m['rank']}     "
                 fname = m.get("file_name") or m["asset_id"]
+                badges = []
+                if m.get("live_photo_video_id"):
+                    badges.append("Live Photo")
+                if m.get("stack_id"):
+                    badges.append(
+                        "Stack primary"
+                        if m.get("stack_primary_id") == m["asset_id"]
+                        else "Stacked"
+                    )
+                badge_str = f" [{' | '.join(badges)}]" if badges else ""
                 reasons = ", ".join(m["reasons"])
                 typer.echo(
-                    f"    [{tag}] {fname} (score={m['composite_score']:.1f}) - {reasons}"
+                    f"    [{tag}] {fname}{badge_str} (score={m['composite_score']:.1f}) - {reasons}"
                 )
 
     if report.junk_summaries:
@@ -409,6 +460,15 @@ def serve(
         device=device,
         offline=offline,
     )
+    if settings.immich_url:
+        try:
+            normalize_api_base_url(settings.immich_url)
+        except ImmichError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+    if settings.immich_url and not settings.api_key:
+        typer.echo("Error: Immich API key is not configured. Pass --api-key or set IMMICH_API_KEY.", err=True)
+        raise typer.Exit(code=1)
     fastapi_app = create_app(settings, dry_run=dry_run)
     target_url = f"http://{host}:{port}"
     typer.echo(f"Serving Immich Triage UI at {target_url} (data_dir={settings.data_dir})")
@@ -446,7 +506,14 @@ def status(
         async with TriageDB(settings.db_path) as db:
             return await db.get_stats()
 
-    stats_data = asyncio.run(_read())
+    try:
+        stats_data = asyncio.run(_read())
+    except (OSError, sqlite3.Error) as exc:
+        if json_out:
+            typer.echo(json.dumps({"error": str(exc)}))
+        else:
+            typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
     if json_out:
         typer.echo(json.dumps(stats_data, indent=2))
         return
@@ -456,7 +523,8 @@ def status(
         f"Assets: {stats_data['total_assets']} cached, {stats_data['scored_assets']} scored"
     )
     typer.echo(
-        f"Bursts: {stats_data['burst_groups']} group(s), {stats_data['burst_losers']} active loser(s)"
+        f"Bursts: {stats_data['burst_groups']} group(s), {stats_data['burst_losers']} active loser(s) | "
+        f"Stacked: {stats_data['stacked_assets']} | Live Photos: {stats_data['live_photo_assets']}"
     )
     typer.echo(
         f"Junk:   {stats_data['junk_total']} active flagged {stats_data['junk_by_category']}"
@@ -491,7 +559,7 @@ def calibrate(
     settings = resolve_settings(data_dir=data_dir)
     try:
         report = asyncio.run(calibrate_thresholds(settings, save=save, min_samples=min_samples))
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
         if json_out:
             typer.echo(json.dumps({"error": str(exc)}))
         else:
@@ -544,18 +612,26 @@ def undo(
     data_dir: Annotated[
         Path | None, typer.Option("--data-dir", help="Local cache and SQLite directory.")
     ] = None,
+    action: Annotated[
+        str,
+        typer.Option(
+            "--action",
+            help="Batch kind to roll back: auto (latest), stack, archive, or all.",
+        ),
+    ] = "auto",
     dry_run: Annotated[
-        bool, typer.Option("--dry-run", help="Preview the batch that would be restored without mutating Immich.")
+        bool, typer.Option("--dry-run", help="Preview the batch that would be rolled back without mutating Immich.")
     ] = False,
     json_out: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
 ) -> None:
-    """Restore the most recent live archive batch back to the Immich timeline."""
-    from immich_triage.pipeline import undo_last_archive
+    """Roll back the most recent live archive or stack batch in Immich."""
+    from immich_triage.pipeline import undo_last_action
 
     settings = resolve_settings(immich_url=url, api_key=api_key, data_dir=data_dir)
+    norm_action = action.strip().lower()
     try:
-        result = asyncio.run(undo_last_archive(settings, dry_run=dry_run))
-    except (ImmichError, RuntimeError, ValueError, OSError) as exc:
+        result = asyncio.run(undo_last_action(settings, action=norm_action, dry_run=dry_run))
+    except (ImmichError, RuntimeError, ValueError, OSError, sqlite3.Error) as exc:
         if json_out:
             typer.echo(json.dumps({"error": str(exc)}))
         else:
@@ -567,10 +643,23 @@ def undo(
         return
 
     if not result["undone"]:
-        typer.echo("Nothing to undo: no live archived batch currently on timeline.")
+        if norm_action == "archive":
+            typer.echo("Nothing to undo: no live archived batch currently on timeline.")
+        elif norm_action == "stack":
+            typer.echo("Nothing to undo: no live stack batch currently active.")
+        else:
+            typer.echo("Nothing to undo: no live archive or stack batch currently active.")
         return
 
-    verb = "Would restore" if result["dry_run"] else "Restored"
-    typer.echo(
-        f"{verb} {result['count']} asset(s) from archive batch {result['batch_timestamp']} to timeline."
-    )
+    if result["restored_count"] > 0:
+        verb = "Would restore" if result["dry_run"] else "Restored"
+        typer.echo(
+            f"{verb} {result['restored_count']} asset(s) from archive batch "
+            f"{result['archive_batch_timestamp']} to timeline."
+        )
+    if result["stacks_deleted"] > 0:
+        verb = "Would delete" if result["dry_run"] else "Deleted"
+        typer.echo(
+            f"{verb} {result['stacks_deleted']} stack(s) ({len(result['stack_asset_ids'])} asset(s)) "
+            f"from stack batch {result['stack_batch_timestamp']}."
+        )

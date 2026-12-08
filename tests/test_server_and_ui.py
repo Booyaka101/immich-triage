@@ -46,7 +46,11 @@ async def _seed_sample_db(db_path: Path, thumbs_dir: Path) -> None:
 
     assets = [
         ImmichAsset.from_api(
-            make_immich_asset_dto("11111111-1111-4111-8111-111111111101", file_name="burst_1.jpg")
+            make_immich_asset_dto(
+                "11111111-1111-4111-8111-111111111101",
+                file_name="burst_1.jpg",
+                live_photo_video_id="99999999-9999-4999-8999-999999999101",
+            )
         ),
         ImmichAsset.from_api(
             make_immich_asset_dto("11111111-1111-4111-8111-111111111102", file_name="burst_2.jpg")
@@ -277,6 +281,44 @@ async def test_server_endpoints_and_safety_guards(tmp_path: Path) -> None:
         assert r_a.status_code == 200
         assert mock_state.assets[3]["visibility"] == "archive"
 
+        # Stack burst via POST /api/actions with winner first
+        r_stk = client.post(
+            "/api/actions",
+            json={
+                "asset_ids": [
+                    "11111111-1111-4111-8111-111111111102",
+                    "11111111-1111-4111-8111-111111111101",
+                ],
+                "action": "stack",
+            },
+        )
+        assert r_stk.status_code == 200
+        stk_data = r_stk.json()
+        assert stk_data["primary_asset_id"] == "11111111-1111-4111-8111-111111111102"
+        assert stk_data["live_photo_companion_count"] == 1
+        assert stk_data["stack_id"] in mock_state.stacks
+        assert client.get("/api/stats").json()["can_undo_stack"] is True
+
+        # Roll back stack via POST /api/undo
+        r_undo_stk = client.post("/api/undo", json={"action": "stack"})
+        assert r_undo_stk.status_code == 200
+        undo_stk_data = r_undo_stk.json()
+        assert undo_stk_data["undone"] is True
+        assert undo_stk_data["stacks_deleted"] == 1
+        assert mock_state.stacks == {}
+        assert client.get("/api/stats").json()["can_undo_stack"] is False
+
+        # Attempting to target the Live Photo companion video ID directly must 400
+        r_lp_block = client.post(
+            "/api/actions",
+            json={
+                "asset_ids": ["99999999-9999-4999-8999-999999999101"],
+                "action": "trash",
+                "confirm_trash": True,
+            },
+        )
+        assert r_lp_block.status_code == 400
+
         # Dismiss burst -> Keep All clears active burst count cleanly
         r_dim = client.post("/api/bursts/dup:group-alpha/dismiss")
         assert r_dim.status_code == 200
@@ -344,6 +386,7 @@ async def test_ui_keyboard_workflows_with_playwright(tmp_path: Path) -> None:
 
             assert page.locator("#burst-grid .card").count() == 2
             assert page.locator("#burst-grid .card.is-winner").count() == 1
+            assert "LIVE PHOTO" in page.locator("#burst-grid .card").nth(0).inner_text()
 
             # Press '2' to override winner to second card; verify PICKED/RANK badges
             page.keyboard.press("2")
@@ -352,6 +395,52 @@ async def test_ui_keyboard_workflows_with_playwright(tmp_path: Path) -> None:
             card1_text = page.locator("#burst-grid .card").nth(1).inner_text()
             assert "RANK #1" in card0_text and "LOSER #1" not in card0_text
             assert "KEEP (PICKED)" in card1_text and "Winner [2]" in card1_text
+
+            # Click "Stack group (KEEP #1 on top)" -> posts winner-first stack action and updates badges
+            stack_btn = page.get_by_role("button", name="Stack group (KEEP #1 on top)")
+            assert stack_btn.is_visible()
+            stack_btn.click()
+            page.wait_for_timeout(350)
+            assert "STACKED" in page.locator("#toast-announcer").inner_text()
+            assert len(mock_state.stacks) == 1
+            only_stack = next(iter(mock_state.stacks.values()))
+            assert only_stack["primaryAssetId"] == "11111111-1111-4111-8111-111111111102"
+            assert "STACKED" in page.locator("#burst-grid .card").nth(0).inner_text()
+            assert "STACK PRIMARY" in page.locator("#burst-grid .card").nth(1).inner_text()
+            assert page.locator("#stat-stacked").inner_text() == "2"
+            assert "Undo Stack" in page.locator("#btn-undo").inner_text()
+            assert page.locator("#btn-burst-stack").inner_text() == "Stacked (KEEP #1 on top)"
+            assert page.locator("#btn-burst-stack").is_disabled() is True
+
+            # Click "Undo Stack" in UI -> deletes stack on Immich and clears stack badges
+            page.click("#btn-undo")
+            page.wait_for_timeout(350)
+            assert "UNDO" in page.locator("#toast-announcer").inner_text()
+            assert len(mock_state.stacks) == 0
+            assert page.locator("#stat-stacked").inner_text() == "0"
+            assert "STACK PRIMARY" not in page.locator("#burst-grid .card").nth(1).inner_text()
+            assert page.locator("#btn-burst-stack").is_disabled() is False
+
+            # Re-stack so Live Photo + Stack warning in trash dialog can be verified, then override winner -> Re-stack state
+            stack_btn.click()
+            page.wait_for_timeout(350)
+            assert len(mock_state.stacks) == 1
+            page.keyboard.press("1")
+            page.wait_for_timeout(250)
+            assert page.locator("#btn-burst-stack").inner_text() == "Re-stack group (KEEP #1 on top)"
+            assert page.locator("#btn-burst-stack").is_disabled() is False
+            page.keyboard.press("2")
+            page.wait_for_timeout(250)
+            assert page.locator("#btn-burst-stack").inner_text() == "Stacked (KEEP #1 on top)"
+
+            # Opening trash dialog with the Live Photo selected must surface Live Photo & stack warnings
+            page.keyboard.press("d")
+            page.wait_for_selector("#trash-dialog[open]")
+            dialog_text = page.locator("#trash-dialog-body").inner_text()
+            assert "livePhotoVideoId" in dialog_text
+            assert "existing stack" in dialog_text
+            page.click('#trash-dialog button[value="cancel"]')
+            page.wait_for_timeout(150)
 
             # Press 'Q' to stage selected loser into Triage: Review album
             page.keyboard.press("q")

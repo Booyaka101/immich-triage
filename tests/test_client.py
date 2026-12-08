@@ -129,6 +129,131 @@ async def test_client_auth_rate_limit_and_actions() -> None:
 
 
 @pytest.mark.asyncio
+async def test_client_stack_crud_and_live_photo_safety() -> None:
+    a1 = "11111111-1111-4111-8111-111111111101"
+    a2 = "11111111-1111-4111-8111-111111111102"
+    a3 = "11111111-1111-4111-8111-111111111103"
+    lp_vid = "99999999-9999-4999-8999-999999999901"
+
+    dto1 = make_immich_asset_dto(
+        a1,
+        file_name="IMG_01.heic",
+        live_photo_video_id=lp_vid,
+        stack_id="stk-existing",
+        stack_primary_id=a1,
+        stack_asset_count=2,
+    )
+    dto2 = make_immich_asset_dto(a2, file_name="IMG_02.heic")
+    # Also test top-level stackId fallback format
+    dto2["stackId"] = "stk-top-only"
+    dto3 = make_immich_asset_dto(a3, file_name="IMG_03.heic")
+    dto_vid = make_immich_asset_dto(lp_vid, asset_type="VIDEO", file_name="IMG_01.mov")
+
+    state = MockImmichState(
+        assets=[dto1, dto2, dto3, dto_vid],
+        duplicate_groups=[{"duplicateId": "dup-lp", "assetIds": [a1, a2]}],
+    )
+    app = create_mock_immich_app(state)
+
+    async with ImmichClient(
+        "http://mock.local",
+        state.api_key,
+        transport=httpx.ASGITransport(app=app),
+    ) as client:
+        imgs = await client.list_image_assets()
+        by_id = {a.id: a for a in imgs}
+        assert lp_vid not in by_id
+        assert by_id[a1].live_photo_video_id == lp_vid
+        assert by_id[a1].stack_id == "stk-existing"
+        assert by_id[a1].stack_primary_id == a1
+        assert by_id[a2].stack_id == "stk-top-only"
+
+        dups = await client.get_duplicates()
+        assert len(dups) == 1
+        assert dups[0].assets[0].live_photo_video_id == lp_vid
+
+        # Known Live Photo companion video ID must never enter trash_assets
+        with pytest.raises(ValueError, match="Live Photo companion video"):
+            await client.trash_assets([lp_vid], confirm=True)
+
+        # create_stack validates >= 2 distinct asset IDs and sets assetIds[0] as primary
+        with pytest.raises(ValueError, match="at least 2"):
+            await client.create_stack([a2])
+        with pytest.raises(ValueError, match="at least 2"):
+            await client.create_stack([a2, a2])
+
+        created = await client.create_stack([a3, a2])
+        assert created["primaryAssetId"] == a3
+        sid = created["id"]
+        assert sid in state.stacks
+
+        # Delete single stack
+        await client.delete_stack(sid)
+        assert sid not in state.stacks
+
+        # Create two stacks and bulk-delete via delete_stacks
+        s1 = await client.create_stack([a3, a2])
+        s2 = await client.create_stack([a1, a3])
+        listed = await client.search_stacks(primary_asset_id=a1)
+        assert len(listed) == 1 and listed[0]["id"] == s2["id"]
+        updated = await client.update_stack(s2["id"], primary_asset_id=a3)
+        assert updated["primaryAssetId"] == a3
+        deleted_count = await client.delete_stacks([s1["id"], s2["id"]])
+        assert deleted_count == 2
+        assert state.stacks == {}
+        assert await client.delete_stacks([]) == 0
+
+        # Verify with_stacked=True exposes non-primary stacked child assets when hidden by default
+        await client.create_stack([a1, a2])
+        state.hide_non_primary_stacked = True
+        without_children = await client.list_image_assets()
+        assert a2 not in {a.id for a in without_children}
+        with_children = await client.list_image_assets(with_stacked=True)
+        assert {a1, a2, a3}.issubset({a.id for a in with_children})
+
+    # Verify register_live_photo_video_ids protects fresh clients before any search call
+    # and PATCH /assets -> PUT /assets fallback works on legacy Immich servers.
+    state.allow_patch_assets = False
+    async with ImmichClient(
+        "http://mock.local",
+        state.api_key,
+        transport=httpx.ASGITransport(app=app),
+    ) as fresh_client:
+        fresh_client.register_live_photo_video_ids([lp_vid])
+        with pytest.raises(ValueError, match="Live Photo companion video"):
+            await fresh_client.trash_assets([lp_vid], confirm=True)
+        await fresh_client.archive_assets([a3])
+        assert any(r[0] == "PUT" and r[1] == "/api/assets" for r in state.recorded_requests)
+        await fresh_client.restore_assets([a3])
+        assert state.assets[2]["visibility"] == "timeline"
+
+    # Bulk DELETE /stacks returning 404/405 falls back per-ID and ignores missing stacks
+    calls: list[tuple[str, str]] = []
+
+    def _delete_fallback(req: httpx.Request) -> httpx.Response:
+        calls.append((req.method, req.url.path))
+        if req.method == "DELETE" and req.url.path == "/api/stacks":
+            return httpx.Response(404, json={"message": "Not found"})
+        if req.method == "DELETE" and req.url.path == "/api/stacks/missing-stk":
+            return httpx.Response(404, json={"message": "Already removed"})
+        return httpx.Response(204)
+
+    async with ImmichClient(
+        "http://mock.local",
+        state.api_key,
+        transport=httpx.MockTransport(_delete_fallback),
+        max_retries=0,
+    ) as fallback_client:
+        count = await fallback_client.delete_stacks(["stk-live", "missing-stk"])
+        assert count == 2
+        assert calls == [
+            ("DELETE", "/api/stacks"),
+            ("DELETE", "/api/stacks/stk-live"),
+            ("DELETE", "/api/stacks/missing-stk"),
+        ]
+
+
+@pytest.mark.asyncio
 async def test_client_connection_error() -> None:
     def _fail(_: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("connection refused")

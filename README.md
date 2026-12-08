@@ -16,9 +16,10 @@ Immich's built-in duplicate detector groups visually similar shots and defaults 
 - **Subject-aware sharpness**: Uses MediaPipe FaceLandmarker bounding boxes (with ONNX Runtime YuNet and OpenCV Haar fallbacks, plus an 8x8 foreground top-quartile tile fallback when no faces appear) so shallow-DOF portrait or macro bokeh is not penalized as blurry.
 - **Blink detection**: Reads MediaPipe FaceLandmarker `eyeBlinkLeft` / `eyeBlinkRight` blendshapes and geometric Eye Aspect Ratio (EAR), or eye-patch gradient/cascade checks under the ONNX YuNet fallback, to push blinking frames below sharp open-eyed shots.
 - **Exposure and junk triage**: Flags near-black pocket frames and blown-out shots via luminance percentiles, and combines `open-clip-torch` zero-shot classification with missing camera EXIF (`exifInfo.make == null`), screen aspect ratios, and `-WA` / `Screenshot` path heuristics to score memes, screenshots, receipts, and documents. Supports `--allow-camera` and `--ignore-album` allowlists for EXIF-stripped exports.
-- **Burst Best-Shot Ranker**: Merges Immich duplicate groups with narrow-timestamp (`<= 10s`) CLIP similarity clusters, crowns `KEEP #1`, and exposes 1-click loser selection or `Keep All [X]` burst dismissal.
+- **Burst Best-Shot Ranker & Native Immich Stacks**: Merges Immich duplicate groups with narrow-timestamp (`<= 10s`) CLIP similarity clusters, crowns `KEEP #1`, supports 1-click loser selection or `Keep All [X]` dismissal, and non-destructively stacks bursts via `POST /api/stacks` (`--stack-bursts` or UI `Stack group (KEEP #1 on top)`) with `KEEP #1` promoted to `primaryAssetId` and rollback via `immich-triage undo --action stack`.
+- **Live Photo & Existing-Stack Safety**: Parses `livePhotoVideoId` and `stack` metadata (`stack.id`, `stack.primaryAssetId`, `stackId`), preserves `type="IMAGE"` filtering, never feeds companion video IDs into `DELETE /api/assets`, surfaces companion warnings during mutations and in the Trash confirmation modal, and defaults to `--on-existing-stack skip` (or `--on-existing-stack merge` with child-orphan verification) so existing RAW+JPEG or multi-shot stacks are never split unexpectedly. Pass `--with-stacked` on `scan` when you also want Immich's hidden non-primary stack children returned by metadata search.
 - **Threshold calibration**: `immich-triage calibrate` sweeps thresholds against your existing Immich favorites/keeps vs archived/trashed photos in SQLite and can persist them to `data_dir/config.json`.
-- **Keyboard-driven FastAPI UI**: Review bursts and quarantined junk locally with `J`/`K` (next/prev), `1-9` (set winner), `S` (select losers), `X` (keep all in burst or toggle junk), `Q` (stage into `Triage: Review`), `A` (archive via `PUT /api/assets`), and `D` (trash via `DELETE /api/assets` with `force=false` after confirmation).
+- **Keyboard-driven FastAPI UI**: Review bursts and quarantined junk locally with `J`/`K` (next/prev), `1-9` (set winner), `S` (select losers), `X` (keep all in burst or toggle junk), `Q` (stage into `Triage: Review`), `A` (archive via `PATCH /api/assets` with `PUT` fallback), `D` (trash via `DELETE /api/assets` with `force=false` after confirmation), and `Stack group (KEEP #1 on top)` (`POST /api/actions` with `action="stack"`), plus one-click `Undo Stack` / `Undo Archive` (`POST /api/undo`), with `LIVE PHOTO`, `STACK PRIMARY`, and `STACKED` badges.
 
 ![Burst Ranker UI](https://raw.githubusercontent.com/Booyaka101/immich-triage/main/docs/burst_ranker.png)
 
@@ -43,7 +44,7 @@ pip install -e .
 
 ## Quickstart
 
-Set your Immich server URL and API key (needs `asset.read`, `asset.update`, `asset.view`, `duplicate.read`, `album.create`, `albumAsset.create`, and `asset.delete` if trashing):
+Set your Immich server URL and API key (needs `asset.read`, `asset.update`, `asset.view`, `duplicate.read`, `album.create`, `albumAsset.create`, `stack.read`, `stack.create`, `stack.delete`, and `asset.delete` if trashing):
 
 ```powershell
 $env:IMMICH_URL = "http://localhost:2283"
@@ -59,45 +60,57 @@ immich-triage doctor
 Example output:
 
 ```text
-immich-triage 1.0.0 | Python 3.11.9
+immich-triage 1.1.0 | Python 3.11.9
 GPU:        NVIDIA GeForce RTX 4090
 SQLite DB:  OK (C:\Users\you\AppData\Local\ImmichTriage\triage.db)
 Face Model: OK (Ready)
 ONNX Fallb: OK (ort 1.28.0, CPU, model ready)
-Immich API: OK | version=3.4.2 | user=owner@immich.local | duplicate_groups=1
+Immich API: OK | version=3.4.2 | user=owner@immich.local | duplicate_groups=2
 ```
 
-Run a dry-run scan first (reads metadata and preview thumbnails, scores locally, writes zero changes to Immich):
+Run a dry-run scan with burst stacking preview first (reads metadata and preview thumbnails, scores locally, writes zero changes to Immich):
 
 ```bash
-immich-triage scan --dry-run
+immich-triage scan --stack-bursts --dry-run
 ```
 
-Example output on an 11-image + 1-video test library (including a 4-photo portrait burst, a 2-photo bokeh cat burst, WhatsApp memes, a mobile screenshot, a grocery receipt, a black pocket shot, and a video):
+Example output on a 14-image + 1-Live-Photo-video test library (including a 2-photo bokeh flower Live Photo burst, a 4-photo portrait burst, an existing RAW+JPEG stack overlapping a burst frame, WhatsApp memes, a mobile screenshot, a grocery receipt, and a black pocket shot):
 
 ```text
-Immich Triage Scan Complete [DRY RUN] | images=11 | newly_scored=11 | cached=0
-Bursts: 2 group(s), 4 loser(s) | Junk flagged: 8 {'blurry': 3, 'meme': 2, 'screenshot': 1, 'receipt': 1, 'underexposed': 1}
+Immich Triage Scan Complete [DRY RUN] | images=14 | newly_scored=14 | cached=0
+Bursts: 3 group(s), 5 loser(s) | Junk flagged: 9 {'blurry': 4, 'meme': 2, 'screenshot': 1, 'receipt': 1, 'underexposed': 1}
+Stacks: 2 would be created (winner promoted), 1 skipped (existing stack (RAW+JPEG/external primary))
+Note: 1 Live Photo asset(s) have companion motion videos (livePhotoVideoId); companion videos are preserved untouched and never passed to trash_assets.
 
 Burst Rankings:
-  Group burst:b0199ecbee75a9cc (timestamp_clip, 2 frames):
-    [KEEP #1] IMG_2001_bokeh.jpg (score=71.7) - KEEP #1 best frame, Subject sharpness 444
-    [#2     ] IMG_2002_blur.jpg (score=4.0) - Softer subject (-98% vs #1), Blurry frame
+  Group burst:4ee34f4b2d3826ec (timestamp_clip, 2 frames):
+    [KEEP #1] IMG_2001_bokeh.jpg [Live Photo] (score=69.7) - KEEP #1 best frame, Subject sharpness 416
+    [#2     ] IMG_2002_blur.jpg (score=-0.3) - Softer subject (-100% vs #1), Blurry frame
+  Group dup:raw-jpeg-overlap (immich_duplicate, 2 frames):
+    [KEEP #1] DSC_9001.jpg [Stacked] (score=85.6) - KEEP #1 best frame, Eyes open (EAR 0.40), Subject sharpness 1737
+    [#2     ] DSC_9002.jpg (score=15.8) - Softer subject (-100% vs #1), Blurry frame
   Group dup:real-burst-portrait (immich_duplicate, 4 frames):
-    [KEEP #1] DSC_8001_sharp.jpg (score=57.7) - KEEP #1 best frame, Eyes open (EAR 0.31), Subject sharpness 443, Immich favorite
-    [#2     ] DSC_8002_blink.jpg (score=45.7) - Blink detected (EAR 0.02)
-    [#3     ] DSC_8004_smear.jpg (score=-4.9) - Softer subject (-96% vs #1), Blurry frame
-    [#4     ] DSC_8003_soft.jpg (score=-17.5) - Blink detected (EAR 0.11), Softer subject (-96% vs #1), Blurry frame
+    [KEEP #1] DSC_8001_sharp.jpg (score=90.6) - KEEP #1 best frame, Eyes open (EAR 0.40), Subject sharpness 1737, Immich favorite
+    [#2     ] DSC_8002_blink.jpg (score=40.9) - Blink detected (EAR 0.02)
+    [#3     ] DSC_8003_soft.jpg (score=15.9) - Softer subject (-100% vs #1), Blurry frame
+    [#4     ] DSC_8004_smear.jpg (score=15.9) - Softer subject (-100% vs #1), Blurry frame
 
 Flagged Junk / Low-Quality Photos:
   [MEME        ] IMG-20261201-WA0002.jpg (score=1.00) - OpenCLIP meme 0.86, WhatsApp filename/path (-WA), Missing camera EXIF
   [SCREENSHOT  ] Screenshot_20261201.png (score=1.00) - OpenCLIP screenshot 0.73, Screenshot filename/path, Screen aspect ratio, Missing camera EXIF
   [UNDEREXPOSED] IMG_9999_pocket.jpg (score=1.00) - Severely underexposed (100% near-black pixels)
   [MEME        ] IMG-20261201-WA0001.jpg (score=0.99) - OpenCLIP meme 0.69, WhatsApp filename/path (-WA), Missing camera EXIF
+  [BLURRY      ] IMG_2002_blur.jpg (score=0.98) - Low subject sharpness (1.6), CLIP quality 0.26
   [RECEIPT     ] receipt_grocery.jpg (score=0.94) - OpenCLIP receipt 0.94, Missing camera EXIF
-  [BLURRY      ] IMG_2002_blur.jpg (score=0.90) - Low subject sharpness (8.0), CLIP quality 0.41
-  [BLURRY      ] DSC_8003_soft.jpg (score=0.80) - Low subject sharpness (16.3), CLIP quality 0.38
-  [BLURRY      ] DSC_8004_smear.jpg (score=0.78) - Low subject sharpness (19.7), CLIP quality 0.22
+  [BLURRY      ] DSC_8004_smear.jpg (score=0.93) - Low subject sharpness (5.6), CLIP quality 0.12
+  [BLURRY      ] DSC_9002.jpg (score=0.92) - Low subject sharpness (6.3), CLIP quality 0.11
+  [BLURRY      ] DSC_8003_soft.jpg (score=0.92) - Low subject sharpness (6.7), CLIP quality 0.11
+```
+
+Create non-destructive Immich Stacks for clean bursts with `KEEP #1` promoted to `primaryAssetId` (pass `--on-existing-stack merge` only when you want overlapping existing stacks merged instead of skipped):
+
+```bash
+immich-triage scan --stack-bursts
 ```
 
 Stage losers and flagged junk into an Immich album named `Triage: Review` without hiding anything from the timeline:
@@ -124,10 +137,11 @@ Tune thresholds from your existing Immich favorites/keeps vs archived/trashed ph
 immich-triage calibrate --save
 ```
 
-Undo the most recent live archive batch (restores those assets back to the Immich timeline):
+Undo the most recent live archive or stack batch (or specify `--action stack`, `--action archive`, or `--action all`):
 
 ```bash
 immich-triage undo
+immich-triage undo --action stack
 ```
 
 ## Configuration
@@ -145,7 +159,7 @@ All options work via CLI flags, environment variables, or `data_dir/config.json`
 - `IMMICH_TRIAGE_FACE_BACKEND` / `--face-backend`: `auto` (MediaPipe -> ONNX YuNet -> OpenCV Haar), `mediapipe`, `onnx`, or `haar`.
 - `IMMICH_TRIAGE_ALLOW_CAMERAS` / `--allow-camera`: Comma-separated env or repeatable CLI flag for camera make/model patterns exempt from meme/screenshot/document flags.
 - `IMMICH_TRIAGE_IGNORE_ALBUMS` / `--ignore-album`: Comma-separated env or repeatable CLI flag for Immich album names exempt from junk flagging.
-- Threshold flags on `scan`: `--burst-window` (`10.0`), `--burst-clip-threshold` (`0.78`), `--meme-threshold` (`0.80`), `--junk-threshold` (`0.72`), `--blur-threshold` (`0.42`), `--batch-size` (`32`), `--concurrency` (`12`).
+- Threshold and stacking flags on `scan`: `--burst-window` (`10.0`), `--burst-clip-threshold` (`0.78`), `--meme-threshold` (`0.80`), `--junk-threshold` (`0.72`), `--blur-threshold` (`0.42`), `--batch-size` (`32`), `--concurrency` (`12`), `--stack-bursts`, `--on-existing-stack` (`skip` or `merge`, mutually guarded against `--archive-losers`), `--with-stacked` (include non-primary stacked children in `POST /api/search/metadata`).
 
 ## Docker
 
@@ -163,8 +177,10 @@ docker run --rm -p 8765:8765 \
 - Scoring operates on Immich `preview` thumbnails rather than full RAW/original files, so subtle micro-focus differences at 100% sensor zoom may not appear if both frames look crisp at preview resolution.
 - Zero-shot OpenCLIP thresholds are calibrated against mixed real photos and synthetic fixtures. Libraries heavy in downloaded camera photos without EXIF or text-heavy street scenes should run `immich-triage calibrate --save` or set `--allow-camera` / `--ignore-album`.
 - MediaPipe `FaceLandmarker` downloads `face_landmarker.task` (~3.8 MB) on first scan if not already present. When unavailable, `immich-triage` falls back to ONNX Runtime YuNet (`face_detection_yunet_2026may.onnx`, ~230 KB, CUDA or CPU execution provider) with eye-patch openness estimation, and then to CPU OpenCV Haar face boxes if offline without cached models.
-- Request and response DTOs were verified against a live Immich `v3.2.2` OpenAPI specification (`/api/spec.json`), while end-to-end execution ran against a local HTTP mock Immich server without touching a live personal Immich library.
+- Request and response DTOs were verified against the Immich OpenAPI specification (`POST /api/stacks`, `GET /api/stacks/{id}`, `DELETE /api/stacks`, `DELETE /api/stacks/{id}`, `AssetResponseDto.livePhotoVideoId`, and `AssetStackResponseDto`), while end-to-end `1.1.0` execution ran against a local HTTP mock Immich server without modifying a live personal Immich library.
+- Immich's `POST /api/stacks` requires at least 2 asset IDs, promotes `assetIds[0]` to `primaryAssetId`, automatically merges existing stacks only when their `primaryAssetId` is included, and removes non-primary child assets from prior stacks if moved individually. To prevent child orphaning, `--on-existing-stack skip` leaves overlapping stacks untouched and `--on-existing-stack merge` resolves full stack membership via `GET /api/stacks/{id}` before calling `POST /api/stacks`, skipping if members cannot be verified.
+- Live Photo companion video IDs (`livePhotoVideoId`) are recorded for warnings and never passed to `DELETE /api/assets` (`trash_assets`) or stacked as standalone frames, so trashing or archiving a Live Photo still image in `immich-triage` leaves Immich's paired video component untouched unless managed inside Immich itself.
 
 ## First distribution step
 
-Publish `immich-triage` 1.0.0 to PyPI and share the `immich-triage scan --dry-run` workflow and screenshots in [immich-app/immich Discussion #25050](https://github.com/immich-app/immich/discussions/25050), where users are already asking for a safe blurry/dark/screenshot cleanup tool.
+Publish `immich-triage` 1.1.0 to PyPI and share the `immich-triage scan --stack-bursts --dry-run` workflow and updated screenshots in [immich-app/immich Discussion #25050](https://github.com/immich-app/immich/discussions/25050), where users are already asking for a safe blurry/dark/screenshot cleanup tool.
