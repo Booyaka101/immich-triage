@@ -65,6 +65,7 @@ class BurstGroupRecord:
     source: str
     winner_asset_id: str
     members: list[BurstMemberRecord]
+    dismissed: bool = False
 
 
 SCHEMA_SQL = """
@@ -86,6 +87,10 @@ CREATE TABLE IF NOT EXISTS assets (
     visibility TEXT NOT NULL DEFAULT 'timeline',
     duplicate_id TEXT,
     checksum TEXT,
+    live_photo_video_id TEXT,
+    stack_id TEXT,
+    stack_primary_id TEXT,
+    stack_asset_count INTEGER,
     raw_meta_json TEXT NOT NULL,
     last_scanned_at TEXT NOT NULL
 );
@@ -180,10 +185,13 @@ def decode_embedding(blob: bytes | None) -> np.ndarray | None:
     return np.frombuffer(blob, dtype=np.float16).astype(np.float32)
 
 
+_TRIAGE_DISPOSITION_ACTIONS_SQL = "('keep', 'quarantine', 'archive', 'restore', 'trash')"
+
 _UNREVIEWED_JUNK_SQL = (
     "a.visibility = 'timeline' "
     "AND COALESCE((SELECT t.action FROM triage_actions t "
-    "WHERE t.asset_id = a.id ORDER BY t.id DESC LIMIT 1), '') "
+    f"WHERE t.asset_id = a.id AND t.action IN {_TRIAGE_DISPOSITION_ACTIONS_SQL} "
+    "ORDER BY t.id DESC LIMIT 1), '') "
     "NOT IN ('keep', 'archive', 'trash')"
 )
 
@@ -213,11 +221,20 @@ class TriageDB:
     async def open(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = await aiosqlite.connect(self.db_path)
-        self._conn.row_factory = aiosqlite.Row
-        await self._conn.executescript(SCHEMA_SQL)
-        await self._ensure_column("asset_scores", "clip_probs_json", "TEXT NOT NULL DEFAULT '{}'")
-        await self._ensure_column("burst_groups", "dismissed", "INTEGER NOT NULL DEFAULT 0")
-        await self._conn.commit()
+        try:
+            self._conn.row_factory = aiosqlite.Row
+            await self._conn.executescript(SCHEMA_SQL)
+            await self._ensure_column("assets", "live_photo_video_id", "TEXT")
+            await self._ensure_column("assets", "stack_id", "TEXT")
+            await self._ensure_column("assets", "stack_primary_id", "TEXT")
+            await self._ensure_column("assets", "stack_asset_count", "INTEGER")
+            await self._conn.execute("CREATE INDEX IF NOT EXISTS idx_assets_stack ON assets(stack_id)")
+            await self._ensure_column("asset_scores", "clip_probs_json", "TEXT NOT NULL DEFAULT '{}'")
+            await self._ensure_column("burst_groups", "dismissed", "INTEGER NOT NULL DEFAULT 0")
+            await self._conn.commit()
+        except Exception:
+            await self.close()
+            raise
 
     async def _ensure_column(self, table: str, column: str, definition: str) -> None:
         cur = await self.conn.execute(f"PRAGMA table_info({table})")
@@ -267,6 +284,10 @@ class TriageDB:
                 a.visibility,
                 a.duplicate_id,
                 a.checksum,
+                a.live_photo_video_id,
+                a.stack_id,
+                a.stack_primary_id,
+                a.stack_asset_count,
                 json.dumps(a.raw),
                 now,
             )
@@ -277,8 +298,10 @@ class TriageDB:
             INSERT INTO assets (
                 id, updated_at, file_created_at, original_file_name, original_path,
                 width, height, file_size_bytes, exif_make, exif_model,
-                is_favorite, visibility, duplicate_id, checksum, raw_meta_json, last_scanned_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                is_favorite, visibility, duplicate_id, checksum,
+                live_photo_video_id, stack_id, stack_primary_id, stack_asset_count,
+                raw_meta_json, last_scanned_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 updated_at = excluded.updated_at,
                 file_created_at = excluded.file_created_at,
@@ -293,6 +316,10 @@ class TriageDB:
                 visibility = excluded.visibility,
                 duplicate_id = excluded.duplicate_id,
                 checksum = excluded.checksum,
+                live_photo_video_id = excluded.live_photo_video_id,
+                stack_id = excluded.stack_id,
+                stack_primary_id = excluded.stack_primary_id,
+                stack_asset_count = excluded.stack_asset_count,
                 raw_meta_json = excluded.raw_meta_json,
                 last_scanned_at = excluded.last_scanned_at
             """,
@@ -432,17 +459,25 @@ class TriageDB:
         )
         await self.conn.commit()
 
-    async def sync_missing_assets_visibility(
+    async def get_missing_active_asset_ids(
         self, seen_ids: set[str], *, include_archived: bool
-    ) -> int:
-        """Mark assets missing from a full Immich scan so stale bursts/junk do not linger."""
+    ) -> list[str]:
+        """Return active cached asset IDs not seen in the current metadata/duplicate scan."""
         target_vis = ("timeline", "archive") if include_archived else ("timeline",)
         placeholders = ",".join("?" for _ in target_vis)
         cur = await self.conn.execute(
             f"SELECT id FROM assets WHERE visibility IN ({placeholders})",
             target_vis,
         )
-        stale_ids = [str(r["id"]) for r in await cur.fetchall() if str(r["id"]) not in seen_ids]
+        return [str(r["id"]) for r in await cur.fetchall() if str(r["id"]) not in seen_ids]
+
+    async def sync_missing_assets_visibility(
+        self, seen_ids: set[str], *, include_archived: bool
+    ) -> int:
+        """Mark assets missing from a full Immich scan so stale bursts/junk do not linger."""
+        stale_ids = await self.get_missing_active_asset_ids(
+            seen_ids, include_archived=include_archived
+        )
         if not stale_ids:
             return 0
         new_vis = "trashed" if include_archived else "remote_inactive"
@@ -518,6 +553,7 @@ class TriageDB:
                     source=g.source,
                     winner_asset_id=winner_id,
                     members=reconciled_members,
+                    dismissed=bool(is_dismissed),
                 )
             )
 
@@ -615,6 +651,7 @@ class TriageDB:
                    a.original_file_name, a.original_path, a.file_created_at,
                    a.width, a.height, a.file_size_bytes, a.exif_make, a.exif_model,
                    a.is_favorite, a.visibility,
+                   a.live_photo_video_id, a.stack_id, a.stack_primary_id, a.stack_asset_count,
                    s.sharpness_subject, s.sharpness_global, s.face_count,
                    s.eyes_open_score, s.blink_detected, s.ear_min,
                    s.clip_quality_score, s.luma_mean, s.exposure_flag,
@@ -688,12 +725,15 @@ class TriageDB:
             SELECT a.id AS asset_id, a.original_file_name, a.original_path, a.file_created_at,
                    a.width, a.height, a.file_size_bytes, a.exif_make, a.exif_model,
                    a.visibility, a.is_favorite,
+                   a.live_photo_video_id, a.stack_id, a.stack_primary_id, a.stack_asset_count,
                    s.sharpness_subject, s.sharpness_global, s.face_count, s.eyes_open_score,
                    s.blink_detected, s.clip_quality_score, s.luma_mean, s.dark_clip_ratio,
                    s.bright_clip_ratio, s.exposure_flag, s.meme_score, s.screenshot_score,
                    s.receipt_score, s.document_score, s.junk_score, s.junk_category,
                    s.junk_reasons_json, s.composite_score,
-                   (SELECT t.action FROM triage_actions t WHERE t.asset_id = a.id ORDER BY t.id DESC LIMIT 1) AS last_action
+                   (SELECT t.action FROM triage_actions t
+                    WHERE t.asset_id = a.id AND t.action IN {_TRIAGE_DISPOSITION_ACTIONS_SQL}
+                    ORDER BY t.id DESC LIMIT 1) AS last_action
             FROM asset_scores s
             JOIN assets a ON a.id = s.asset_id
             WHERE {where_sql}
@@ -711,6 +751,107 @@ class TriageDB:
             items.append(item)
         return {"total": total, "items": items}
 
+    async def _fetch_asset_meta_by_column(
+        self, column: str, values: list[str]
+    ) -> tuple[list[str], list[dict[str, Any]]]:
+        if column not in {"id", "stack_id"}:
+            raise ValueError(f"Unsupported asset lookup column: {column!r}")
+        clean = list(dict.fromkeys(str(v).strip() for v in values if str(v).strip()))
+        if not clean:
+            return [], []
+        placeholders = ",".join("?" for _ in clean)
+        cur = await self.conn.execute(
+            f"""
+            SELECT id, original_file_name, original_path, visibility,
+                   live_photo_video_id, stack_id, stack_primary_id, stack_asset_count
+            FROM assets
+            WHERE {column} IN ({placeholders})
+            """,
+            clean,
+        )
+        return clean, [dict(row) for row in await cur.fetchall()]
+
+    async def get_assets_by_ids(self, asset_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Fetch asset metadata rows keyed by asset ID."""
+        _, rows = await self._fetch_asset_meta_by_column("id", asset_ids)
+        return {str(row["id"]): row for row in rows}
+
+    async def get_assets_by_stack_ids(self, stack_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
+        """Fetch all cached assets belonging to any of the provided stack IDs."""
+        clean, rows = await self._fetch_asset_meta_by_column("stack_id", stack_ids)
+        grouped: dict[str, list[dict[str, Any]]] = {sid: [] for sid in clean}
+        for row in rows:
+            grouped.setdefault(str(row["stack_id"]), []).append(row)
+        return grouped
+
+    async def find_live_photo_parents_for_video_ids(
+        self, candidate_ids: list[str]
+    ) -> list[tuple[str, str]]:
+        """Return (still_asset_id, live_photo_video_id) pairs matching any ID in candidate_ids."""
+        clean = list(dict.fromkeys(str(cid).strip() for cid in candidate_ids if str(cid).strip()))
+        if not clean:
+            return []
+        placeholders = ",".join("?" for _ in clean)
+        cur = await self.conn.execute(
+            f"""
+            SELECT id, live_photo_video_id
+            FROM assets
+            WHERE live_photo_video_id IN ({placeholders})
+            """,
+            clean,
+        )
+        return [(str(r["id"]), str(r["live_photo_video_id"])) for r in await cur.fetchall()]
+
+    async def update_assets_stack(
+        self,
+        asset_ids: list[str],
+        stack_id: str | None,
+        stack_primary_id: str | None,
+        stack_asset_count: int | None = None,
+        *,
+        last_scanned_at: str | None = None,
+        commit: bool = True,
+    ) -> None:
+        clean = list(dict.fromkeys(str(aid).strip() for aid in asset_ids if str(aid).strip()))
+        if not clean:
+            return
+        placeholders = ",".join("?" for _ in clean)
+        await self.conn.execute(
+            f"""
+            UPDATE assets
+            SET stack_id = ?, stack_primary_id = ?, stack_asset_count = ?,
+                last_scanned_at = COALESCE(?, last_scanned_at)
+            WHERE id IN ({placeholders})
+            """,
+            [stack_id, stack_primary_id, stack_asset_count, last_scanned_at, *clean],
+        )
+        if commit:
+            await self.conn.commit()
+
+    async def clear_stacks_by_stack_ids(
+        self, stack_ids: list[str], *, commit: bool = True
+    ) -> list[str]:
+        clean = list(dict.fromkeys(str(sid).strip() for sid in stack_ids if str(sid).strip()))
+        if not clean:
+            return []
+        placeholders = ",".join("?" for _ in clean)
+        cur = await self.conn.execute(
+            f"SELECT id FROM assets WHERE stack_id IN ({placeholders})",
+            clean,
+        )
+        cleared_ids = [str(r["id"]) for r in await cur.fetchall()]
+        await self.conn.execute(
+            f"""
+            UPDATE assets
+            SET stack_id = NULL, stack_primary_id = NULL, stack_asset_count = NULL
+            WHERE stack_id IN ({placeholders})
+            """,
+            clean,
+        )
+        if commit:
+            await self.conn.commit()
+        return cleared_ids
+
     async def record_actions(
         self,
         asset_ids: list[str],
@@ -719,11 +860,13 @@ class TriageDB:
         album_id: str | None = None,
         dry_run: bool = False,
         details: dict[str, Any] | None = None,
+        executed_at: str | None = None,
     ) -> None:
         if not asset_ids:
             return
-        now = utc_now_iso()
-        details_str = json.dumps(details or {})
+        now = executed_at or utc_now_iso()
+        details_payload = details or {}
+        details_str = json.dumps(details_payload)
         await self.conn.executemany(
             """
             INSERT INTO triage_actions (asset_id, action, album_id, dry_run, executed_at, details_json)
@@ -738,6 +881,26 @@ class TriageDB:
                 await self.update_asset_visibility(asset_ids, "timeline", commit=False)
             elif action == "trash":
                 await self.update_asset_visibility(asset_ids, "trashed", commit=False)
+            elif action == "stack":
+                stack_id = str(details_payload.get("stack_id") or "").strip() or None
+                primary_id = str(details_payload.get("primary_asset_id") or asset_ids[0]).strip() or None
+                if stack_id:
+                    target_ids = [
+                        str(aid)
+                        for aid in (details_payload.get("stack_asset_ids") or asset_ids)
+                        if str(aid).strip()
+                    ]
+                    await self.update_assets_stack(
+                        target_ids, stack_id, primary_id, len(target_ids), commit=False
+                    )
+            elif action == "unstack":
+                undone_sids = [
+                    str(sid)
+                    for sid in (details_payload.get("stack_ids") or [])
+                    if str(sid).strip()
+                ]
+                if undone_sids:
+                    await self.clear_stacks_by_stack_ids(undone_sids, commit=False)
         await self.conn.commit()
 
     async def update_asset_visibility(
@@ -787,6 +950,94 @@ class TriageDB:
         )
         asset_ids = [str(r["asset_id"]) for r in await cur.fetchall()]
         return (batch_ts, asset_ids) if asset_ids else None
+
+    async def get_latest_undoable_stack_batch(self) -> tuple[str, list[str], list[str]] | None:
+        """Return (executed_at, stack_ids, asset_ids) for the most recent live stack batch still active."""
+        unstack_cur = await self.conn.execute(
+            """
+            SELECT id, details_json
+            FROM triage_actions
+            WHERE action = 'unstack' AND dry_run = 0
+            ORDER BY id ASC
+            """
+        )
+        undone_after: dict[str, int] = {}
+        for urow in await unstack_cur.fetchall():
+            uid = int(urow["id"])
+            try:
+                udata = json.loads(urow["details_json"] or "{}")
+            except ValueError:
+                udata = {}
+            for sid in udata.get("stack_ids") or []:
+                s = str(sid).strip()
+                if s:
+                    undone_after[s] = max(undone_after.get(s, 0), uid)
+            single_sid = str(udata.get("stack_id") or "").strip()
+            if single_sid:
+                undone_after[single_sid] = max(undone_after.get(single_sid, 0), uid)
+
+        stack_cur = await self.conn.execute(
+            """
+            SELECT t.id, t.asset_id, t.executed_at, t.details_json,
+                   a.stack_id AS current_stack_id, a.last_scanned_at
+            FROM triage_actions t
+            LEFT JOIN assets a ON a.id = t.asset_id
+            WHERE t.action = 'stack' AND t.dry_run = 0
+            ORDER BY t.executed_at DESC, t.id DESC
+            """
+        )
+        rows = await stack_cur.fetchall()
+        for srow in rows:
+            s_row_id = int(srow["id"])
+            try:
+                sdata = json.loads(srow["details_json"] or "{}")
+            except ValueError:
+                sdata = {}
+            own_sid = str(sdata.get("stack_id") or "").strip()
+            for sup_sid in sdata.get("superseded_stack_ids") or []:
+                sup = str(sup_sid).strip()
+                if sup and sup != own_sid:
+                    undone_after[sup] = max(undone_after.get(sup, 0), s_row_id)
+
+        target_ts: str | None = None
+        batch_stack_ids: list[str] = []
+        batch_asset_ids: list[str] = []
+        seen_sids: set[str] = set()
+        seen_aids: set[str] = set()
+
+        for row in rows:
+            ts = str(row["executed_at"])
+            if target_ts is not None and ts != target_ts:
+                break
+            try:
+                details = json.loads(row["details_json"] or "{}")
+            except ValueError:
+                details = {}
+            sid = str(details.get("stack_id") or "").strip()
+            if not sid:
+                continue
+            row_id = int(row["id"])
+            if undone_after.get(sid, 0) > row_id:
+                continue
+            # If a subsequent full scan explicitly saw this asset unstacked/re-stacked, skip stale stack.
+            last_scanned = row["last_scanned_at"]
+            cur_sid = row["current_stack_id"]
+            if last_scanned and str(last_scanned) > ts and cur_sid != sid:
+                continue
+
+            if target_ts is None:
+                target_ts = ts
+            if sid not in seen_sids:
+                seen_sids.add(sid)
+                batch_stack_ids.append(sid)
+            aid = str(row["asset_id"])
+            if aid not in seen_aids:
+                seen_aids.add(aid)
+                batch_asset_ids.append(aid)
+
+        if target_ts is None or not batch_stack_ids:
+            return None
+        return target_ts, batch_stack_ids, batch_asset_ids
 
     async def record_scan_run(
         self,
@@ -915,14 +1166,58 @@ class TriageDB:
                 "SELECT * FROM scan_runs ORDER BY started_at DESC LIMIT 1"
             )
         ).fetchone()
+        stacked_assets = int(
+            (
+                await (
+                    await self.conn.execute(
+                        "SELECT COUNT(*) AS c FROM assets WHERE stack_id IS NOT NULL AND visibility = 'timeline'"
+                    )
+                ).fetchone()
+            )["c"]
+        )
+        live_photo_assets = int(
+            (
+                await (
+                    await self.conn.execute(
+                        "SELECT COUNT(*) AS c FROM assets WHERE live_photo_video_id IS NOT NULL"
+                    )
+                ).fetchone()
+            )["c"]
+        )
+        undo_archive = await self.get_latest_undoable_batch()
+        undo_stack = await self.get_latest_undoable_stack_batch()
+        latest_undo_action: str | None = None
+        latest_undo_count = 0
+        if undo_archive is not None and undo_stack is not None:
+            if undo_stack[0] > undo_archive[0]:
+                latest_undo_action = "stack"
+                latest_undo_count = len(undo_stack[1])
+            elif undo_archive[0] > undo_stack[0]:
+                latest_undo_action = "archive"
+                latest_undo_count = len(undo_archive[1])
+            else:
+                latest_undo_action = "all"
+                latest_undo_count = len(undo_stack[1]) + len(undo_archive[1])
+        elif undo_stack is not None:
+            latest_undo_action = "stack"
+            latest_undo_count = len(undo_stack[1])
+        elif undo_archive is not None:
+            latest_undo_action = "archive"
+            latest_undo_count = len(undo_archive[1])
 
         return {
             "total_assets": total_assets,
             "scored_assets": scored_assets,
             "burst_groups": burst_groups,
             "burst_losers": burst_losers,
+            "stacked_assets": stacked_assets,
+            "live_photo_assets": live_photo_assets,
             "junk_total": sum(categories.values()),
             "junk_by_category": categories,
             "actions_by_type": actions,
             "last_scan": dict(last_scan_row) if last_scan_row else None,
+            "latest_undo_action": latest_undo_action,
+            "latest_undo_count": latest_undo_count,
+            "can_undo_stack": undo_stack is not None,
+            "can_undo_archive": undo_archive is not None,
         }

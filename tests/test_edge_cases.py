@@ -6,6 +6,7 @@ import asyncio
 import json
 from pathlib import Path
 
+import aiosqlite
 import httpx
 import pytest
 from typer.testing import CliRunner
@@ -14,7 +15,12 @@ from immich_triage.cli import app as cli_app
 from immich_triage.client import ImmichClient
 from immich_triage.config import resolve_settings
 from immich_triage.db import TriageDB
-from immich_triage.pipeline import calibrate_thresholds, execute_triage_action, run_scan
+from immich_triage.pipeline import (
+    calibrate_thresholds,
+    execute_triage_action,
+    run_scan,
+    undo_last_action,
+)
 from tests.fixtures import (
     make_immich_asset_dto,
     make_meme_jpeg,
@@ -266,3 +272,153 @@ def test_calibrate_thresholds_and_cli(tmp_path: Path) -> None:
     assert cli_res.exit_code == 0
     cli_json = json.loads(cli_res.stdout)
     assert cli_json["sufficient_data"] is True
+
+
+@pytest.mark.asyncio
+async def test_legacy_db_migration_and_orphan_guard(tmp_path: Path) -> None:
+    # Create a v1.0.0-style assets table lacking the new stack/Live Photo columns
+    legacy_db_path = tmp_path / "legacy_triage.db"
+    async with aiosqlite.connect(legacy_db_path) as raw_conn:
+        await raw_conn.executescript(
+            """
+            CREATE TABLE assets (
+                id TEXT PRIMARY KEY,
+                updated_at TEXT NOT NULL,
+                file_created_at TEXT NOT NULL,
+                original_file_name TEXT NOT NULL,
+                original_path TEXT NOT NULL,
+                width INTEGER,
+                height INTEGER,
+                file_size_bytes INTEGER,
+                exif_make TEXT,
+                exif_model TEXT,
+                is_favorite INTEGER NOT NULL DEFAULT 0,
+                visibility TEXT NOT NULL DEFAULT 'timeline',
+                duplicate_id TEXT,
+                checksum TEXT,
+                raw_meta_json TEXT NOT NULL,
+                last_scanned_at TEXT NOT NULL
+            );
+            """
+        )
+        await raw_conn.commit()
+
+    # Opening via TriageDB must migrate columns cleanly
+    async with TriageDB(legacy_db_path) as db:
+        cur = await db.conn.execute("PRAGMA table_info(assets)")
+        cols = {str(r["name"]) for r in await cur.fetchall()}
+        assert {"live_photo_video_id", "stack_id", "stack_primary_id", "stack_asset_count"}.issubset(cols)
+
+    # Orphan guard test: an asset reports stack_asset_count=3 while only 1 member is known and GET /stacks/id 404s
+    a1 = "20000000-0000-4000-8000-000000000001"
+    a2 = "20000000-0000-4000-8000-000000000002"
+    state = MockImmichState(
+        assets=[
+            make_immich_asset_dto(a1, file_name="orphan_w.jpg"),
+            make_immich_asset_dto(
+                a2,
+                file_name="orphan_c.jpg",
+                stack_id="stk-unlisted",
+                stack_primary_id="missing-primary-id",
+                stack_asset_count=3,
+            ),
+        ],
+        thumbnails={
+            a1: make_sharp_portrait_jpeg(eyes_open=True),
+            a2: make_motion_blurred_jpeg(25),
+        },
+        duplicate_groups=[{"duplicateId": "dup-orphan", "assetIds": [a1, a2]}],
+        stacks={},  # GET /stacks/stk-unlisted returns 404
+    )
+    settings = resolve_settings(data_dir=tmp_path / "orphan_data")
+    if CACHED_FACE_MODEL.exists():
+        settings.face_model_path = CACHED_FACE_MODEL
+
+    async with ImmichClient(
+        "http://mock.local",
+        state.api_key,
+        transport=httpx.ASGITransport(app=create_mock_immich_app(state)),
+    ) as client:
+        rep = await run_scan(
+            settings,
+            dry_run=False,
+            stack_bursts=True,
+            on_existing_stack="merge",
+            client_override=client,
+        )
+        assert rep.stacks_created == 0
+        assert rep.stacks_skipped == 1
+        assert "orphan guard" in rep.stack_results[0]["reason"]
+        # Direct execute_triage_action on the unverified stack must also enforce orphan guard
+        async with TriageDB(settings.db_path) as db:
+            with pytest.raises(ValueError, match="orphan guard"):
+                await execute_triage_action(db, client, asset_ids=[a1, a2], action="stack", dry_run=True)
+            # stackId-only asset with missing GET /stacks/{id} must also refuse merge
+            a3 = "20000000-0000-4000-8000-000000000003"
+            dto_top_only = make_immich_asset_dto(a3, file_name="top_only.jpg")
+            dto_top_only["stackId"] = "stk-top-missing"
+            from immich_triage.client import ImmichAsset
+
+            await db.upsert_assets([ImmichAsset.from_api(dto_top_only)])
+            with pytest.raises(ValueError, match="orphan guard"):
+                await execute_triage_action(db, client, asset_ids=[a1, a3], action="stack", dry_run=True)
+            dry_stack_res = await undo_last_action(settings, action="all", dry_run=True, client_override=client)
+            assert dry_stack_res["undone"] is False
+
+
+@pytest.mark.asyncio
+async def test_dismissed_burst_and_kept_junk_preserved_across_stack_scans(
+    tmp_path: Path,
+) -> None:
+    # Keep All dismissal must keep a burst excluded from subsequent stack_bursts/archive_losers scans,
+    # and Keep disposition on a junk frame must survive stack/unstack audit events.
+    k1 = "50000000-0000-4000-8000-000000000001"
+    k2 = "50000000-0000-4000-8000-000000000002"
+    state = MockImmichState(
+        assets=[
+            make_immich_asset_dto(k1, file_name="KEEP_1.jpg", file_created_at="2026-11-01T10:00:00.000Z"),
+            make_immich_asset_dto(k2, file_name="KEEP_2_blur.jpg", file_created_at="2026-11-01T10:00:01.000Z"),
+        ],
+        thumbnails={
+            k1: make_sharp_portrait_jpeg(eyes_open=True),
+            k2: make_motion_blurred_jpeg(25),
+        },
+        duplicate_groups=[{"duplicateId": "dup-keep-all", "assetIds": [k1, k2]}],
+    )
+    app = create_mock_immich_app(state)
+    settings = resolve_settings(immich_url="http://mock.local", api_key=state.api_key, data_dir=tmp_path)
+    if CACHED_FACE_MODEL.exists():
+        settings.face_model_path = CACHED_FACE_MODEL
+
+    async with ImmichClient(
+        "http://mock.local", state.api_key, transport=httpx.ASGITransport(app=app)
+    ) as client:
+        first = await run_scan(settings, client_override=client)
+        assert first.burst_groups == 1
+
+        async with TriageDB(settings.db_path) as db:
+            # Mark blurry k2 as Keep Selected in Junk Quarantine, then stack & unstack
+            await execute_triage_action(db, client, asset_ids=[k2], action="keep")
+            assert await db.list_junk_assets(include_acted=False) == {"total": 0, "items": []}
+
+            await execute_triage_action(db, client, asset_ids=[k1, k2], action="stack")
+            # Recording 'stack' must NOT resurrect k2 into unreviewed junk
+            assert await db.list_junk_assets(include_acted=False) == {"total": 0, "items": []}
+
+            # Undo the stack via undo_last_action ('unstack') -> k2 must stay kept out of unreviewed junk
+        undo_res = await undo_last_action(settings, action="stack", client_override=client)
+        assert undo_res["undone"] is True
+        async with TriageDB(settings.db_path) as db:
+            assert await db.list_junk_assets(include_acted=False) == {"total": 0, "items": []}
+            dismissed = await db.dismiss_burst_group("dup:dup-keep-all")
+            assert dismissed is not None
+
+        # Subsequent scans with --stack-bursts or --archive-losers must leave the dismissed burst untouched
+        rep_stack = await run_scan(settings, stack_bursts=True, client_override=client)
+        assert rep_stack.burst_groups == 0
+        assert rep_stack.stacks_created == 0
+        assert state.stacks == {}
+
+        rep_arch = await run_scan(settings, archive_losers=True, client_override=client)
+        assert rep_arch.archived_count == 0
+        assert state.assets[1]["visibility"] == "timeline"

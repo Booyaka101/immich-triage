@@ -22,7 +22,12 @@ from immich_triage.client import (
 )
 from immich_triage.config import TriageSettings
 from immich_triage.db import TriageDB
-from immich_triage.pipeline import cleanup_pipeline_resources, execute_triage_action, run_scan
+from immich_triage.pipeline import (
+    cleanup_pipeline_resources,
+    execute_triage_action,
+    run_scan,
+    undo_last_action,
+)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -36,6 +41,7 @@ class ActionRequest(BaseModel):
     action: str = Field(..., min_length=1)
     album_name: str | None = None
     confirm_trash: bool = False
+    on_existing_stack: str = "merge"
 
 
 class ScanRequest(BaseModel):
@@ -43,6 +49,27 @@ class ScanRequest(BaseModel):
     limit: int | None = Field(default=None, ge=1)
     rescan: bool = False
     stage_album: bool = False
+    stack_bursts: bool = False
+    on_existing_stack: str = "skip"
+    with_stacked: bool = False
+
+
+class UndoRequest(BaseModel):
+    action: str = "auto"
+
+
+@asynccontextmanager
+async def _translate_immich_errors():
+    try:
+        yield
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ImmichAuthError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ImmichRateLimitError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except (ImmichConnectionError, ImmichApiError, ImmichConfigError) as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 def _safe_thumb_file(thumbs_dir: Path, asset_id: str) -> Path:
@@ -195,7 +222,7 @@ def create_app(
         client: ImmichClient | None = app.state.client
         effective_dry_run = bool(app.state.dry_run)
         album_name = body.album_name or settings.review_album_name
-        try:
+        async with _translate_immich_errors():
             return await execute_triage_action(
                 db,
                 client,
@@ -204,15 +231,21 @@ def create_app(
                 album_name=album_name,
                 dry_run=effective_dry_run,
                 confirm_trash=body.confirm_trash,
+                on_existing_stack=body.on_existing_stack,
             )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except ImmichAuthError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-        except ImmichRateLimitError as exc:
-            raise HTTPException(status_code=429, detail=str(exc)) from exc
-        except (ImmichConnectionError, ImmichApiError, ImmichConfigError) as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/api/undo")
+    async def trigger_undo(body: UndoRequest) -> dict[str, Any]:
+        client: ImmichClient | None = app.state.client
+        effective_dry_run = bool(app.state.dry_run)
+        norm_action = body.action.strip().lower()
+        async with _translate_immich_errors():
+            return await undo_last_action(
+                settings,
+                action=norm_action,
+                dry_run=effective_dry_run,
+                client_override=client,
+            )
 
     @app.post("/api/scan")
     async def trigger_scan(body: ScanRequest) -> dict[str, Any]:
@@ -227,22 +260,19 @@ def create_app(
             raise HTTPException(status_code=409, detail="A scan is already running.")
         async with lock:
             effective_dry = app.state.dry_run if body.dry_run is None else body.dry_run
-            try:
+            async with _translate_immich_errors():
                 report = await run_scan(
                     settings,
                     dry_run=bool(effective_dry),
                     limit=body.limit,
                     rescan=body.rescan,
                     stage_album=body.stage_album,
+                    stack_bursts=body.stack_bursts,
+                    on_existing_stack=body.on_existing_stack,
+                    with_stacked=body.with_stacked,
                     use_executor=True,
                     client_override=client,
                 )
-            except ImmichAuthError as exc:
-                raise HTTPException(status_code=403, detail=str(exc)) from exc
-            except ImmichRateLimitError as exc:
-                raise HTTPException(status_code=429, detail=str(exc)) from exc
-            except (ImmichConnectionError, ImmichApiError, ImmichConfigError) as exc:
-                raise HTTPException(status_code=502, detail=str(exc)) from exc
 
         return {
             "run_id": report.run_id,
@@ -253,6 +283,11 @@ def create_app(
             "burst_losers": report.burst_losers,
             "junk_flagged": report.junk_flagged,
             "junk_by_category": report.junk_by_category,
+            "stacks_created": report.stacks_created,
+            "stacks_skipped": report.stacks_skipped,
+            "stack_skip_reasons": report.stack_skip_reasons,
+            "live_photo_assets": report.live_photo_assets,
+            "live_photo_warnings": report.live_photo_warnings,
             "dry_run": report.dry_run,
         }
 

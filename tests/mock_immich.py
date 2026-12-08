@@ -31,6 +31,14 @@ class MockAssetsDelete(BaseModel):
     force: bool = False
 
 
+class MockStackCreate(BaseModel):
+    assetIds: list[str]
+
+
+class MockStackUpdate(BaseModel):
+    primaryAssetId: str
+
+
 @dataclass
 class MockImmichState:
     api_key: str = "test-immich-api-key"
@@ -39,8 +47,12 @@ class MockImmichState:
     duplicate_groups: list[dict[str, Any]] = field(default_factory=list)
     albums: list[dict[str, Any]] = field(default_factory=list)
     album_assets: dict[str, list[str]] = field(default_factory=dict)
+    stacks: dict[str, dict[str, Any]] = field(default_factory=dict)
     recorded_requests: list[tuple[str, str, Any]] = field(default_factory=list)
     require_v3_filter: bool = False
+    allow_patch_assets: bool = True
+    allow_put_assets: bool = True
+    hide_non_primary_stacked: bool = False
     fail_next_rate_limit: int = 0
     user_email: str = "owner@immich.local"
 
@@ -52,6 +64,36 @@ def create_mock_immich_app(state: MockImmichState) -> FastAPI:
     def _auth(x_api_key: str | None) -> None:
         if x_api_key != state.api_key:
             raise HTTPException(status_code=401, detail="Invalid API key")
+
+    def _sync_stacks_to_assets() -> None:
+        if not state.stacks:
+            return
+        asset_to_stack: dict[str, dict[str, Any]] = {}
+        for stk in state.stacks.values():
+            info = {
+                "id": stk["id"],
+                "primaryAssetId": stk["primaryAssetId"],
+                "assetCount": len(stk["assetIds"]),
+            }
+            for aid in stk["assetIds"]:
+                asset_to_stack[aid] = info
+        managed_ids = set(asset_to_stack.keys())
+        for asset in state.assets:
+            aid = asset["id"]
+            if aid in managed_ids:
+                asset["stack"] = asset_to_stack[aid]
+            elif isinstance(asset.get("stack"), dict):
+                sid = asset["stack"].get("id")
+                if sid and sid not in state.stacks:
+                    asset["stack"] = None
+
+    def _stack_dto(stk: dict[str, Any]) -> dict[str, Any]:
+        by_id = {a["id"]: a for a in state.assets}
+        return {
+            "id": stk["id"],
+            "primaryAssetId": stk["primaryAssetId"],
+            "assets": [by_id[aid] for aid in stk["assetIds"] if aid in by_id],
+        }
 
     @app.get("/api/server/ping")
     async def ping() -> dict[str, str]:
@@ -77,6 +119,7 @@ def create_mock_immich_app(state: MockImmichState) -> FastAPI:
         x_api_key: str | None = Header(default=None),
     ) -> dict[str, Any]:
         _auth(x_api_key)
+        _sync_stacks_to_assets()
         body = await request.json()
         state.recorded_requests.append(("POST", "/api/search/metadata", body))
 
@@ -109,6 +152,7 @@ def create_mock_immich_app(state: MockImmichState) -> FastAPI:
             for alb_id in req_albums:
                 allowed_by_album.update(state.album_assets.get(str(alb_id), []))
 
+        with_stacked = bool(body.get("withStacked", False))
         filtered = [
             a
             for a in state.assets
@@ -116,6 +160,12 @@ def create_mock_immich_app(state: MockImmichState) -> FastAPI:
             and (not req_type or a.get("type") == req_type)
             and (not req_vis or a.get("visibility", "timeline") == req_vis)
             and (allowed_by_album is None or a.get("id") in allowed_by_album)
+            and (
+                not state.hide_non_primary_stacked
+                or with_stacked
+                or not isinstance(a.get("stack"), dict)
+                or a["stack"].get("primaryAssetId") == a.get("id")
+            )
         ]
 
         size = int(body.get("size") or 250)
@@ -147,6 +197,7 @@ def create_mock_immich_app(state: MockImmichState) -> FastAPI:
     @app.get("/api/duplicates")
     async def get_duplicates(x_api_key: str | None = Header(default=None)) -> list[dict[str, Any]]:
         _auth(x_api_key)
+        _sync_stacks_to_assets()
         state.recorded_requests.append(("GET", "/api/duplicates", None))
         by_id = {a["id"]: a for a in state.assets}
         out: list[dict[str, Any]] = []
@@ -222,13 +273,8 @@ def create_mock_immich_app(state: MockImmichState) -> FastAPI:
                 results.append({"id": aid, "success": True})
         return results
 
-    @app.put("/api/assets", status_code=204)
-    async def update_assets(
-        body: MockAssetsUpdate,
-        x_api_key: str | None = Header(default=None),
-    ) -> Response:
-        _auth(x_api_key)
-        state.recorded_requests.append(("PUT", "/api/assets", body.model_dump()))
+    def _apply_bulk_update(method: str, body: MockAssetsUpdate) -> Response:
+        state.recorded_requests.append((method, "/api/assets", body.model_dump()))
         target_ids = set(body.ids)
         for asset in state.assets:
             if asset["id"] in target_ids:
@@ -238,6 +284,26 @@ def create_mock_immich_app(state: MockImmichState) -> FastAPI:
                 if body.isFavorite is not None:
                     asset["isFavorite"] = body.isFavorite
         return Response(status_code=204)
+
+    @app.patch("/api/assets", status_code=204)
+    async def patch_assets(
+        body: MockAssetsUpdate,
+        x_api_key: str | None = Header(default=None),
+    ) -> Response:
+        _auth(x_api_key)
+        if not state.allow_patch_assets:
+            raise HTTPException(status_code=405, detail="PATCH /assets disabled in legacy mode")
+        return _apply_bulk_update("PATCH", body)
+
+    @app.put("/api/assets", status_code=204)
+    async def update_assets(
+        body: MockAssetsUpdate,
+        x_api_key: str | None = Header(default=None),
+    ) -> Response:
+        _auth(x_api_key)
+        if not state.allow_put_assets:
+            raise HTTPException(status_code=405, detail="PUT /assets removed in Immich v5 mode")
+        return _apply_bulk_update("PUT", body)
 
     @app.delete("/api/assets", status_code=204)
     async def delete_assets(
@@ -250,6 +316,129 @@ def create_mock_immich_app(state: MockImmichState) -> FastAPI:
         for asset in state.assets:
             if asset["id"] in target_ids:
                 asset["isTrashed"] = True
+        return Response(status_code=204)
+
+    @app.get("/api/stacks")
+    async def list_stacks(
+        primaryAssetId: str | None = Query(default=None),
+        x_api_key: str | None = Header(default=None),
+    ) -> list[dict[str, Any]]:
+        _auth(x_api_key)
+        _sync_stacks_to_assets()
+        return [
+            _stack_dto(stk)
+            for stk in state.stacks.values()
+            if not primaryAssetId or stk["primaryAssetId"] == primaryAssetId
+        ]
+
+    @app.get("/api/stacks/{stack_id}")
+    async def get_stack(
+        stack_id: str,
+        x_api_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _auth(x_api_key)
+        if stack_id not in state.stacks:
+            raise HTTPException(status_code=404, detail="Stack not found")
+        return _stack_dto(state.stacks[stack_id])
+
+    @app.patch("/api/stacks/{stack_id}")
+    async def update_stack(
+        stack_id: str,
+        body: MockStackUpdate,
+        x_api_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _auth(x_api_key)
+        state.recorded_requests.append(("PATCH", f"/api/stacks/{stack_id}", body.model_dump()))
+        if stack_id not in state.stacks:
+            raise HTTPException(status_code=404, detail="Stack not found")
+        stk = state.stacks[stack_id]
+        if body.primaryAssetId not in stk["assetIds"]:
+            raise HTTPException(status_code=400, detail="primaryAssetId not in stack")
+        stk["primaryAssetId"] = body.primaryAssetId
+        _sync_stacks_to_assets()
+        return _stack_dto(stk)
+
+    @app.post("/api/stacks", status_code=201)
+    async def create_stack(
+        body: MockStackCreate,
+        x_api_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _auth(x_api_key)
+        state.recorded_requests.append(("POST", "/api/stacks", body.model_dump()))
+        ordered = list(dict.fromkeys(body.assetIds))
+        if len(ordered) < 2:
+            raise HTTPException(status_code=400, detail="assetIds must contain at least 2 assets")
+        by_id = {a["id"]: a for a in state.assets}
+        missing = [aid for aid in ordered if aid not in by_id]
+        if missing:
+            raise HTTPException(status_code=400, detail=f"Unknown assetIds: {missing}")
+
+        merged_ids = list(ordered)
+        ordered_set = set(ordered)
+        for sid, existing in list(state.stacks.items()):
+            if existing["primaryAssetId"] in ordered_set:
+                for aid in existing["assetIds"]:
+                    if aid not in merged_ids:
+                        merged_ids.append(aid)
+                del state.stacks[sid]
+            else:
+                remaining = [aid for aid in existing["assetIds"] if aid not in ordered_set]
+                if len(remaining) < 2:
+                    del state.stacks[sid]
+                else:
+                    existing["assetIds"] = remaining
+                    if existing["primaryAssetId"] not in remaining:
+                        existing["primaryAssetId"] = remaining[0]
+
+        stack_id = str(uuid.uuid4())
+        new_stack = {
+            "id": stack_id,
+            "primaryAssetId": ordered[0],
+            "assetIds": merged_ids,
+        }
+        state.stacks[stack_id] = new_stack
+        for aid in merged_ids:
+            by_id[aid]["stack"] = {
+                "id": stack_id,
+                "primaryAssetId": ordered[0],
+                "assetCount": len(merged_ids),
+            }
+        _sync_stacks_to_assets()
+        return _stack_dto(new_stack)
+
+    @app.delete("/api/stacks/{stack_id}", status_code=204)
+    async def delete_stack(
+        stack_id: str,
+        x_api_key: str | None = Header(default=None),
+    ) -> Response:
+        _auth(x_api_key)
+        state.recorded_requests.append(("DELETE", f"/api/stacks/{stack_id}", None))
+        stk = state.stacks.pop(stack_id, None)
+        if stk is None:
+            raise HTTPException(status_code=404, detail="Stack not found")
+        affected = set(stk["assetIds"])
+        for asset in state.assets:
+            if asset["id"] in affected:
+                asset["stack"] = None
+        return Response(status_code=204)
+
+    @app.delete("/api/stacks", status_code=204)
+    async def delete_stacks(
+        body: MockBulkIds,
+        x_api_key: str | None = Header(default=None),
+    ) -> Response:
+        _auth(x_api_key)
+        state.recorded_requests.append(("DELETE", "/api/stacks", body.model_dump()))
+        affected: set[str] = set()
+        for sid in body.ids:
+            stk = state.stacks.pop(sid, None)
+            if stk is not None:
+                affected.update(stk["assetIds"])
+        for asset in state.assets:
+            if asset["id"] in affected or (
+                isinstance(asset.get("stack"), dict) and asset["stack"].get("id") in body.ids
+            ):
+                asset["stack"] = None
         return Response(status_code=204)
 
     return app

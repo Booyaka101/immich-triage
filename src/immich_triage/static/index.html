@@ -310,6 +310,11 @@
       justify-content: center;
     }
 
+    .burst-grid .thumb-wrap {
+      aspect-ratio: 16 / 10;
+      max-block-size: 360px;
+    }
+
     .thumb-wrap img {
       inline-size: 100%;
       block-size: 100%;
@@ -324,7 +329,15 @@
       display: flex;
       justify-content: space-between;
       align-items: flex-start;
+      gap: 0.35rem;
       pointer-events: none;
+    }
+
+    .thumb-badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.3rem;
+      justify-content: flex-end;
     }
 
     .thumb-overlay > * {
@@ -512,7 +525,9 @@
     <div class="stats-strip" id="stats-strip">
       <span>Photos: <strong id="stat-total">0</strong></span>
       <span>Losers: <strong id="stat-losers">0</strong></span>
+      <span>Stacked: <strong id="stat-stacked">0</strong></span>
       <span>Junk: <strong id="stat-junk">0</strong></span>
+      <button type="button" id="btn-undo" title="Roll back the most recent live archive or stack batch" disabled>Undo</button>
       <button type="button" id="btn-scan" title="Run incremental scan">Scan Library</button>
     </div>
   </header>
@@ -529,6 +544,7 @@
         <div class="toolbar-group">
           <button type="button" id="btn-select-losers">Select Losers [S]</button>
           <button type="button" id="btn-burst-keep-all" class="keep-btn">Keep All [X]</button>
+          <button type="button" id="btn-burst-stack" class="keep-btn">Stack group (KEEP #1 on top)</button>
           <button type="button" id="btn-burst-quarantine" class="warn-btn">Stage Selected to Review [Q]</button>
           <button type="button" id="btn-burst-archive" class="primary">Archive Selected [A]</button>
           <button type="button" id="btn-burst-trash" class="danger-btn">Trash Selected [D]</button>
@@ -711,7 +727,30 @@
       state.stats = stats;
       el("stat-total").textContent = String(stats.scored_assets ?? 0);
       el("stat-losers").textContent = String(stats.burst_losers ?? 0);
+      el("stat-stacked").textContent = String(stats.stacked_assets ?? 0);
       el("stat-junk").textContent = String(stats.junk_total ?? 0);
+      const undoBtn = el("btn-undo");
+      if (stats.latest_undo_action) {
+        undoBtn.disabled = false;
+        const count = stats.latest_undo_count || 1;
+        const label =
+          stats.latest_undo_action === "stack"
+            ? "Undo Stack"
+            : (stats.latest_undo_action === "archive" ? "Undo Archive" : "Undo Batch");
+        undoBtn.textContent = `${label} (${count})`;
+        undoBtn.title =
+          stats.latest_undo_action === "stack"
+            ? `Delete ${count} stack(s) from the latest stack batch (photos stay untouched)`
+            : (
+              stats.latest_undo_action === "archive"
+                ? `Restore ${count} archived photo(s) back to the timeline`
+                : `Roll back ${count} item(s) from the latest batch`
+            );
+      } else {
+        undoBtn.disabled = true;
+        undoBtn.textContent = "Undo";
+        undoBtn.title = "Roll back the most recent live archive or stack batch";
+      }
     }
 
     async function refreshData() {
@@ -790,14 +829,40 @@
       }
     }
 
+    function appendAssetMetaBadges(container, item) {
+      const assetId = item.asset_id || item.id;
+      if (item.live_photo_video_id) {
+        const lpBadge = document.createElement("span");
+        lpBadge.className = "badge warn";
+        lpBadge.textContent = "LIVE PHOTO";
+        lpBadge.title = `Companion video ${item.live_photo_video_id} is preserved untouched`;
+        container.appendChild(lpBadge);
+      }
+      if (item.stack_id) {
+        const stackBadge = document.createElement("span");
+        const isPrimary = item.stack_primary_id === assetId;
+        stackBadge.className = isPrimary ? "badge keep" : "badge";
+        stackBadge.textContent = isPrimary ? "STACK PRIMARY" : "STACKED";
+        stackBadge.title = `Existing stack ${item.stack_id}`;
+        container.appendChild(stackBadge);
+      }
+    }
+
     function renderBurstGroup() {
       const grid = el("burst-grid");
       const empty = el("burst-empty");
       grid.replaceChildren();
 
+      const stackBtn = el("btn-burst-stack");
       if (!state.bursts.length) {
         el("group-indicator").textContent = "0 / 0";
         el("group-source-badge").hidden = true;
+        el("btn-prev-group").disabled = true;
+        el("btn-next-group").disabled = true;
+        el("btn-select-losers").disabled = true;
+        el("btn-burst-keep-all").disabled = true;
+        stackBtn.disabled = true;
+        stackBtn.textContent = "Stack group (KEEP #1 on top)";
         empty.hidden = false;
         updateActionButtonLabels();
         return;
@@ -805,6 +870,27 @@
 
       empty.hidden = true;
       const grp = state.bursts[state.groupIdx];
+      el("btn-prev-group").disabled = state.bursts.length <= 1;
+      el("btn-next-group").disabled = state.bursts.length <= 1;
+      el("btn-select-losers").disabled = false;
+      el("btn-burst-keep-all").disabled = false;
+      const members = grp.members || [];
+      const stackIdsInGroup = new Set(members.map((m) => m.stack_id).filter(Boolean));
+      const alreadyWinnerStacked = (
+        members.length >= 2 &&
+        stackIdsInGroup.size === 1 &&
+        members.every((m) => m.stack_id && m.stack_primary_id === grp.winner_asset_id)
+      );
+      if (alreadyWinnerStacked) {
+        stackBtn.disabled = true;
+        stackBtn.textContent = "Stacked (KEEP #1 on top)";
+      } else if (stackIdsInGroup.size > 0) {
+        stackBtn.disabled = members.length < 2;
+        stackBtn.textContent = "Re-stack group (KEEP #1 on top)";
+      } else {
+        stackBtn.disabled = members.length < 2;
+        stackBtn.textContent = "Stack group (KEEP #1 on top)";
+      }
       el("group-indicator").textContent = `Group ${state.groupIdx + 1} / ${state.bursts.length}`;
       const srcBadge = el("group-source-badge");
       srcBadge.textContent = grp.source.replace("_", " ");
@@ -829,11 +915,17 @@
           : `RANK #${member.rank}`;
         overlay.appendChild(rankBadge);
 
+        const rightBadges = document.createElement("div");
+        rightBadges.className = "thumb-badges";
         if (member.blink_detected) {
           const blinkBadge = document.createElement("span");
           blinkBadge.className = "badge danger";
           blinkBadge.textContent = "BLINK";
-          overlay.appendChild(blinkBadge);
+          rightBadges.appendChild(blinkBadge);
+        }
+        appendAssetMetaBadges(rightBadges, member);
+        if (rightBadges.childElementCount > 0) {
+          overlay.appendChild(rightBadges);
         }
         thumbWrap.appendChild(overlay);
 
@@ -935,16 +1027,22 @@
         catBadge.className = "badge warn";
         catBadge.textContent = `${String(item.junk_category || "").toUpperCase()} ${Number(item.junk_score).toFixed(2)}`;
         overlay.appendChild(catBadge);
+        const rightBadges = document.createElement("div");
+        rightBadges.className = "thumb-badges";
         if (item.last_action === "quarantine") {
           const stagedBadge = document.createElement("span");
           stagedBadge.className = "badge keep";
           stagedBadge.textContent = "STAGED";
-          overlay.appendChild(stagedBadge);
+          rightBadges.appendChild(stagedBadge);
         } else if (item.last_action) {
           const actBadge = document.createElement("span");
           actBadge.className = "badge";
           actBadge.textContent = String(item.last_action).toUpperCase();
-          overlay.appendChild(actBadge);
+          rightBadges.appendChild(actBadge);
+        }
+        appendAssetMetaBadges(rightBadges, item);
+        if (rightBadges.childElementCount > 0) {
+          overlay.appendChild(rightBadges);
         }
         thumbWrap.appendChild(overlay);
 
@@ -1038,6 +1136,22 @@
       return focused ? [focused.asset_id] : [];
     }
 
+    function findLoadedAssetsById(assetIds) {
+      const wanted = new Set(assetIds);
+      const matches = new Map();
+      for (const grp of state.bursts) {
+        for (const m of grp.members || []) {
+          if (wanted.has(m.asset_id)) matches.set(m.asset_id, m);
+        }
+      }
+      for (const item of state.junk) {
+        if (wanted.has(item.asset_id) && !matches.has(item.asset_id)) {
+          matches.set(item.asset_id, item);
+        }
+      }
+      return matches;
+    }
+
     async function runAction(action, confirmTrash = false, explicitIds = null) {
       const ids = explicitIds || activeSelectionIds();
       if (!ids.length) {
@@ -1046,8 +1160,23 @@
       }
       if (action === "trash" && !confirmTrash) {
         state.pendingTrashIds = ids;
+        const selectedMeta = findLoadedAssetsById(ids);
+        let lpSelected = 0;
+        let stackedSelected = 0;
+        for (const meta of selectedMeta.values()) {
+          if (meta.live_photo_video_id) lpSelected += 1;
+          if (meta.stack_id) stackedSelected += 1;
+        }
+        const notes = [];
+        if (lpSelected > 0) {
+          notes.push(`${lpSelected} Live Photo still(s) have companion motion videos (livePhotoVideoId) that remain untouched in Immich.`);
+        }
+        if (stackedSelected > 0) {
+          notes.push(`${stackedSelected} selected photo(s) belong to an existing stack.`);
+        }
+        const extraNote = notes.length ? ` Warning: ${notes.join(" ")}` : "";
         el("trash-dialog-body").textContent =
-          `Move ${ids.length} selected asset(s) to Immich Trash? Uses DELETE /api/assets with force: false.`;
+          `Move ${ids.length} selected asset(s) to Immich Trash? Uses DELETE /api/assets with force: false.${extraNote}`;
         el("trash-dialog").showModal();
         return;
       }
@@ -1064,7 +1193,20 @@
           for (const id of ids) state.junkSelected.delete(id);
         }
         const modeNote = res.dry_run ? " (dry run)" : "";
-        showToast(`${action.toUpperCase()}: ${res.count} asset(s)${modeNote}.`);
+        const lpCount = res.live_photo_companion_count || 0;
+        const lpNote = lpCount > 0 ? ` | ${lpCount} Live Photo companion video(s) preserved` : "";
+        const extraWarns = (res.warnings || []).filter((w) => !String(w).includes("livePhotoVideoId"));
+        const warnNote = extraWarns.length ? ` | ${extraWarns[0]}` : "";
+        if (action === "stack") {
+          if (res.skipped) {
+            showToast(`STACK: ${res.reason || "already stacked"}${modeNote}.`);
+          } else {
+            const stackTag = res.stack_id ? ` [${String(res.stack_id).slice(0, 8)}]` : "";
+            showToast(`STACKED${stackTag}: ${res.count} asset(s) with KEEP #1 on top${modeNote}${lpNote}${warnNote}.`);
+          }
+        } else {
+          showToast(`${action.toUpperCase()}: ${res.count} asset(s)${modeNote}${lpNote}${warnNote}.`);
+        }
         await refreshData();
       } catch (err) {
         showToast(`Action failed: ${err.message}`);
@@ -1116,6 +1258,18 @@
       const grp = state.bursts[state.groupIdx];
       if (grp) dismissBurstGroup(grp.group_id);
     });
+    el("btn-burst-stack").addEventListener("click", () => {
+      const grp = state.bursts[state.groupIdx];
+      if (!grp || !grp.members || grp.members.length < 2) {
+        showToast("Need at least 2 photos in the burst group to stack.");
+        return;
+      }
+      const orderedIds = [
+        grp.winner_asset_id,
+        ...grp.members.filter((m) => m.asset_id !== grp.winner_asset_id).map((m) => m.asset_id),
+      ];
+      runAction("stack", false, orderedIds);
+    });
     el("btn-burst-quarantine").addEventListener("click", () => runAction("quarantine"));
     el("btn-burst-archive").addEventListener("click", () => runAction("archive"));
     el("btn-burst-trash").addEventListener("click", () => runAction("trash", false));
@@ -1156,6 +1310,33 @@
       el("min-score-val").textContent = state.junkMinScore.toFixed(2);
     });
     el("min-score-range").addEventListener("change", loadJunkFiltered);
+
+    el("btn-undo").addEventListener("click", async () => {
+      const btn = el("btn-undo");
+      btn.disabled = true;
+      try {
+        const res = await apiJson("/api/undo", {
+          method: "POST",
+          body: JSON.stringify({ action: "auto" }),
+        });
+        if (!res.undone) {
+          showToast("Nothing to undo.");
+        } else {
+          const modeNote = res.dry_run ? " (dry run)" : "";
+          const parts = [];
+          if (res.stacks_deleted > 0) {
+            parts.push(`deleted ${res.stacks_deleted} stack(s)`);
+          }
+          if (res.restored_count > 0) {
+            parts.push(`restored ${res.restored_count} asset(s)`);
+          }
+          showToast(`UNDO${modeNote}: ${parts.join(", ") || `${res.count} item(s)`}.`);
+        }
+        await refreshData();
+      } catch (err) {
+        showToast(`Undo failed: ${err.message}`);
+      }
+    });
 
     el("btn-scan").addEventListener("click", async () => {
       const btn = el("btn-scan");
