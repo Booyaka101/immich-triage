@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.0 - 2026-12-20
+
+Face-Snapping Synchronized Full-Res Side-by-Side Loupe for pixel-level burst inspection.
+
+- **Primary face bounding box persistence (`scorer.py`, `db.py`)**: Added `normalize_primary_face_bbox()` to select the largest detected face box and normalize it to `[0.0, 1.0]` `(face_x, face_y, face_w, face_h)` (or `None` when `face_count == 0`). Extended `AssetScoreRecord`, SQLite schema, idempotent `ALTER TABLE asset_scores ADD COLUMN` migrations in `TriageDB.open()`, and `upsert_scores()`. Returned `face_bbox: {x, y, w, h} | null` alongside EXIF shutter (`exif_exposure_time`), ISO (`exif_iso`), aperture (`exif_f_number`), and focal length (`exif_focal_length`) on burst members in `db.list_burst_groups()`.
+- **On-demand full-resolution proxy with bounded LRU cache (`client.py`, `config.py`, `server.py`)**: Validated `size in {"thumbnail", "preview", "fullsize"}` in `ImmichClient.fetch_thumbnail()`. Added `GET /api/image/{asset_id}?size=fullsize` backed by an on-disk LRU cache (`data_dir/fullsize_cache`, 128 MB default cap configurable via `IMMICH_TRIAGE_FULLSIZE_CACHE_MB`, evicting oldest mtime files, never prefetched during scans). Falls back to cached preview with `X-Immich-Triage-Fallback: preview` when offline or when Immich returns `404`/`400`, with strict path-traversal rejection in `_safe_thumb_file`.
+- **Side-by-Side Synced Loupe UI (`static/index.html`)**: Added `Compare (C)` buttons on Burst Ranker groups and cards opening a full-viewport darkroom `<dialog>` split 50/50. The left pane pins `KEEP #1` while the right pane displays the compared candidate (default `#2`) with a compact burst filmstrip and `ArrowLeft`/`ArrowRight` stepping. Added synchronized pan/zoom (`Fit (0)`, `100%`, `200%`, `400%`, mouse-wheel zoom, locked pointer drag panning), `FULLSIZE` vs `PREVIEW` response-header badges, auto-enabled `Face-Snap (F)` zooming each primary face to ~45% pane height using each pane's own `face_bbox` center as base offset while syncing user pan deltas, a metric delta bar (sharpness, blink/eyes-open, EXIF shutter/ISO/aperture, file size, rank score), and Loupe hotkeys (`1` promote right candidate, `A` archive, `D` Trash confirmation modal, `Esc`/`C` close preserving scroll).
+
 ## 1.1.0 - 2026-12-08
 
 Native Immich Stacks support, stack rollback in `undo`, and Live Photo (`livePhotoVideoId`) pair safety.
