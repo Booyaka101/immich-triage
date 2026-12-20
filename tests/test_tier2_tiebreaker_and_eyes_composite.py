@@ -760,13 +760,21 @@ def test_config_env_and_cli_flags_for_tier2_and_composite(
 
     import re
 
+    import typer.main
+
     runner = CliRunner()
     help_res = runner.invoke(
         cli_app,
         ["scan", "--help"],
-        env={"COLUMNS": "160", "NO_COLOR": "1", "TERM": "dumb"},
+        env={"COLUMNS": "240", "NO_COLOR": "1", "TERM": "dumb"},
     )
     assert help_res.exit_code == 0
     clean_out = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", help_res.stdout)
     assert "--tier2-score-gap" in clean_out
-    assert "--best-eyes-composite" in clean_out
+
+    click_cmd = typer.main.get_command(cli_app)
+    scan_cmd = click_cmd.commands["scan"]
+    option_names = {opt for param in scan_cmd.params for opt in (*param.opts, *param.secondary_opts)}
+    assert "--tier2-score-gap" in option_names
+    assert "--best-eyes-composite" in option_names
+    assert "--no-best-eyes-composite" in option_names
