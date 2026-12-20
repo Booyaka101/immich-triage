@@ -1,5 +1,5 @@
 """Immich Triage: local RTX 4090 photo triage and burst-ranking companion for Immich."""
 
-__version__ = "1.2.1"
+__version__ = "1.3.0"
 
 __all__ = ["__version__"]

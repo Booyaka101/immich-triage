@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.0 - 2026-12-20
+
+Tier-2 full-res ROI focus tiebreaker, worst-person eyes-open burst ranking, and opt-in Poisson best-eyes composite.
+
+- **Tier-2 full-res ROI Tenengrad / PSF focus tiebreaker (`scorer.py`, `bursts.py`, `pipeline.py`, `db.py`)**: Strictly gated by `needs_tier2_tiebreaker` (`score_gap < 8.0`, `TIER2_TIEBREAKER_SCORE_GAP = 8.0`, configurable via `--tier2-score-gap` / `IMMICH_TRIAGE_TIER2_SCORE_GAP`) so `size=fullsize` images are fetched only for the top-2 frames of close-tie bursts (never for non-bursts, clear winners with `score_gap >= 8`, or ranks #3+). Extracts ROIs prioritized by 5-point eye landmarks, face boxes, and center-weighted salient ROI fallback, computes Tenengrad gradient energy plus contrast-invariant Gaussian re-blur PSF sharpness, breaks close burst ties deterministically, and persists diagnostics on `BurstGroupRecord.tiebreaker`, `ScanReport.burst_summaries`, and SQLite `burst_groups.tiebreaker_json`.
+- **5-point face/eye landmark QA contract and worst-person eyes-open burst ranking (`scorer.py`, `bursts.py`, `db.py`)**: Aligned MediaPipe, ONNX YuNet, and Haar paths on sorted per-person `FaceLandmarkQA` (`left_eye`, `right_eye`, `nose`, `left_mouth`, `right_mouth`, `eyes_open_score`, `ear`, `blink_detected`) stored in `asset_scores.face_qa_json`. Multi-person bursts rank by worst-person eyes-open and blink status and penalize missing faces so a frame where one person blinked cannot outrank a frame where everyone's eyes are open.
+- **Opt-in local Poisson-blended best-eyes composite (`scorer.py`, `bursts.py`, `pipeline.py`, `config.py`, `cli.py`)**: Disabled by default (`best_eyes_composite=False`, opt-in via `--best-eyes-composite` / `IMMICH_TRIAGE_BEST_EYES_COMPOSITE`). Aligns open donor eyes onto the best base frame via a bounded 2D similarity transform and blends each eye locally with `cv2.seamlessClone` (with automatic pure-NumPy red-black SOR Poisson fallback), saving composites under `data_dir/composites/` with DB and report provenance.
+
 ## 1.2.1 - 2026-12-20
 
 Hardening fixes for the v1.2.0 Side-by-Side Synced Loupe, full-resolution image proxy cache, and face bounding box handling.
