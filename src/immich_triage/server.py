@@ -183,6 +183,38 @@ async def _serve_preview_image(
     return _image_response(data, fallback=fallback_header)
 
 
+async def _fetch_with_preview_fallback(
+    asset_id: str,
+    size: str,
+    settings: TriageSettings,
+    client: ImmichClient | None,
+    preview_path: Path,
+) -> tuple[bytes | None, Response | None]:
+    """Fetch requested image size from Immich, returning a preview fallback Response on offline/400/404."""
+    if client is None:
+        if preview_path.exists():
+            return None, _image_response(preview_path.read_bytes(), fallback="preview")
+        raise HTTPException(status_code=404, detail="Image not cached offline.")
+
+    try:
+        return await client.fetch_thumbnail(asset_id, size=size), None
+    except ImmichApiError as exc:
+        if exc.status_code in (400, 404):
+            if preview_path.exists():
+                return None, _image_response(preview_path.read_bytes(), fallback="preview")
+            if exc.status_code == 400 and size == "fullsize":
+                return None, await _serve_preview_image(
+                    asset_id, settings, client, fallback_header="preview"
+                )
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except ImmichConnectionError as exc:
+        if preview_path.exists():
+            return None, _image_response(preview_path.read_bytes(), fallback="preview")
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except (ImmichAuthError, ImmichRateLimitError) as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
 def create_app(
     settings: TriageSettings,
     *,
@@ -409,55 +441,28 @@ def create_app(
         if normalized_size == "preview":
             return await _serve_preview_image(asset_id, settings, client)
 
+        preview_path = _safe_thumb_file(settings.thumbs_dir, asset_id)
         if normalized_size == "thumbnail":
-            preview_path = _safe_thumb_file(settings.thumbs_dir, asset_id)
-            if client is None:
-                if preview_path.exists():
-                    return _image_response(preview_path.read_bytes(), fallback="preview")
-                raise HTTPException(status_code=404, detail="Image not cached offline.")
-            try:
-                data = await client.fetch_thumbnail(asset_id, size="thumbnail")
-                return _image_response(data)
-            except ImmichApiError as exc:
-                if exc.status_code in (400, 404) and preview_path.exists():
-                    return _image_response(preview_path.read_bytes(), fallback="preview")
-                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
-            except (ImmichConnectionError, ImmichAuthError, ImmichRateLimitError) as exc:
-                raise HTTPException(status_code=502, detail=str(exc)) from exc
+            data, fallback_resp = await _fetch_with_preview_fallback(
+                asset_id, "thumbnail", settings, client, preview_path
+            )
+            return fallback_resp if fallback_resp is not None else _image_response(data or b"")
 
         # size == "fullsize": on-demand proxy backed by bounded on-disk LRU cache
         fullsize_path = _safe_thumb_file(settings.fullsize_cache_dir, asset_id)
-        preview_path = _safe_thumb_file(settings.thumbs_dir, asset_id)
-
         cache_lock: asyncio.Lock = app.state.fullsize_cache_lock
         async with cache_lock:
             if fullsize_path.exists():
                 _touch_cache_file(fullsize_path)
                 return _image_response(fullsize_path.read_bytes())
 
-        if client is None:
-            if preview_path.exists():
-                return _image_response(preview_path.read_bytes(), fallback="preview")
-            raise HTTPException(status_code=404, detail="Image not cached offline.")
+        data, fallback_resp = await _fetch_with_preview_fallback(
+            asset_id, "fullsize", settings, client, preview_path
+        )
+        if fallback_resp is not None:
+            return fallback_resp
 
-        try:
-            data = await client.fetch_thumbnail(asset_id, size="fullsize")
-        except ImmichApiError as exc:
-            if exc.status_code in (400, 404):
-                if preview_path.exists():
-                    return _image_response(preview_path.read_bytes(), fallback="preview")
-                if exc.status_code == 400:
-                    return await _serve_preview_image(
-                        asset_id, settings, client, fallback_header="preview"
-                    )
-            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
-        except ImmichConnectionError as exc:
-            if preview_path.exists():
-                return _image_response(preview_path.read_bytes(), fallback="preview")
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-        except (ImmichAuthError, ImmichRateLimitError) as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-
+        assert data is not None
         async with cache_lock:
             _write_lru_cache_file(
                 settings.fullsize_cache_dir,

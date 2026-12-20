@@ -746,14 +746,16 @@
       background: #10151f;
       border-top: 1px solid #252e3f;
       padding: 0.5rem 0.9rem;
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
-      gap: 0.45rem 0.8rem;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem 0.65rem;
       font-size: 0.8rem;
       flex-shrink: 0;
     }
 
     .loupe-metric-cell {
+      flex: 1 1 175px;
+      min-inline-size: 0;
       background: #161d2b;
       border: 1px solid #263145;
       border-radius: 8px;
@@ -761,6 +763,10 @@
       display: flex;
       flex-direction: column;
       gap: 0.15rem;
+    }
+
+    .loupe-metric-cell.is-wide {
+      flex: 1.8 1 285px;
     }
 
     .loupe-metric-label {
@@ -780,6 +786,11 @@
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+    }
+
+    .loupe-metric-cell.is-wide .loupe-metric-values {
+      white-space: normal;
+      line-height: 1.25;
     }
 
     .delta-pos {
@@ -996,7 +1007,7 @@
 
   <div id="toast-announcer" class="toast-bar" role="status" aria-live="polite" hidden></div>
 
-  <dialog id="loupe-dialog" aria-labelledby="loupe-title">
+  <dialog id="loupe-dialog" aria-labelledby="loupe-title" tabindex="-1">
     <header class="loupe-header">
       <div class="loupe-header-group">
         <h1 id="loupe-title">Synced Compare Loupe</h1>
@@ -1940,7 +1951,7 @@
           <div class="loupe-metric-label"><span>Blink / Eyes</span><span class="${eyesCls}">${escapeHtml(eyesDeltaText)}</span></div>
           <div class="loupe-metric-values">${escapeHtml(eyesL)} vs ${escapeHtml(eyesR)}</div>
         </div>
-        <div class="loupe-metric-cell">
+        <div class="loupe-metric-cell is-wide">
           <div class="loupe-metric-label"><span>EXIF Shutter / ISO / f</span><span class="delta-neutral">${exifSame ? "Match" : "Diff"}</span></div>
           <div class="loupe-metric-values">${escapeHtml(exifL)} vs ${escapeHtml(exifR)}</div>
         </div>
@@ -2083,6 +2094,7 @@
       loupe.open = true;
       if (!loupeDialog.open) {
         loupeDialog.showModal();
+        loupeDialog.focus({ preventScroll: true });
       }
       renderLoupe({ resetView: true });
       requestAnimationFrame(() => applyLoupeTransforms());
