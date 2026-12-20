@@ -47,6 +47,10 @@ class AssetScoreRecord:
     clip_probs: dict[str, float] | None = None
     scored_at: str = ""
     asset_updated_at: str = ""
+    face_x: float | None = None
+    face_y: float | None = None
+    face_w: float | None = None
+    face_h: float | None = None
 
 
 @dataclass(slots=True)
@@ -120,7 +124,11 @@ CREATE TABLE IF NOT EXISTS asset_scores (
     composite_score REAL NOT NULL,
     clip_embedding BLOB,
     clip_probs_json TEXT NOT NULL DEFAULT '{}',
-    asset_updated_at TEXT NOT NULL DEFAULT ''
+    asset_updated_at TEXT NOT NULL DEFAULT '',
+    face_x REAL,
+    face_y REAL,
+    face_w REAL,
+    face_h REAL
 );
 
 CREATE TABLE IF NOT EXISTS burst_groups (
@@ -230,6 +238,10 @@ class TriageDB:
             await self._ensure_column("assets", "stack_asset_count", "INTEGER")
             await self._conn.execute("CREATE INDEX IF NOT EXISTS idx_assets_stack ON assets(stack_id)")
             await self._ensure_column("asset_scores", "clip_probs_json", "TEXT NOT NULL DEFAULT '{}'")
+            await self._ensure_column("asset_scores", "face_x", "REAL")
+            await self._ensure_column("asset_scores", "face_y", "REAL")
+            await self._ensure_column("asset_scores", "face_w", "REAL")
+            await self._ensure_column("asset_scores", "face_h", "REAL")
             await self._ensure_column("burst_groups", "dismissed", "INTEGER NOT NULL DEFAULT 0")
             await self._conn.commit()
         except Exception:
@@ -358,6 +370,10 @@ class TriageDB:
                 encode_embedding(s.clip_embedding),
                 json.dumps(s.clip_probs or {}),
                 s.asset_updated_at,
+                float(s.face_x) if s.face_x is not None else None,
+                float(s.face_y) if s.face_y is not None else None,
+                float(s.face_w) if s.face_w is not None else None,
+                float(s.face_h) if s.face_h is not None else None,
             )
             for s in scores
         ]
@@ -369,8 +385,8 @@ class TriageDB:
                 luma_mean, dark_clip_ratio, bright_clip_ratio, exposure_flag,
                 meme_score, screenshot_score, receipt_score, document_score,
                 junk_score, junk_category, junk_reasons_json, composite_score, clip_embedding,
-                clip_probs_json, asset_updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                clip_probs_json, asset_updated_at, face_x, face_y, face_w, face_h
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(asset_id) DO UPDATE SET
                 scored_at = excluded.scored_at,
                 model_key = excluded.model_key,
@@ -395,7 +411,11 @@ class TriageDB:
                 composite_score = excluded.composite_score,
                 clip_embedding = excluded.clip_embedding,
                 clip_probs_json = excluded.clip_probs_json,
-                asset_updated_at = excluded.asset_updated_at
+                asset_updated_at = excluded.asset_updated_at,
+                face_x = excluded.face_x,
+                face_y = excluded.face_y,
+                face_w = excluded.face_w,
+                face_h = excluded.face_h
             """,
             rows,
         )
@@ -417,7 +437,8 @@ class TriageDB:
                    s.clip_quality_score, s.luma_mean, s.dark_clip_ratio, s.bright_clip_ratio,
                    s.exposure_flag, s.meme_score, s.screenshot_score, s.receipt_score,
                    s.document_score, s.junk_score, s.junk_category, s.junk_reasons_json,
-                   s.composite_score, s.clip_embedding, s.clip_probs_json
+                   s.composite_score, s.clip_embedding, s.clip_probs_json,
+                   s.face_x, s.face_y, s.face_w, s.face_h
             FROM assets a
             JOIN asset_scores s ON s.asset_id = a.id
             {where}
@@ -652,8 +673,10 @@ class TriageDB:
                    a.width, a.height, a.file_size_bytes, a.exif_make, a.exif_model,
                    a.is_favorite, a.visibility,
                    a.live_photo_video_id, a.stack_id, a.stack_primary_id, a.stack_asset_count,
+                   a.raw_meta_json,
                    s.sharpness_subject, s.sharpness_global, s.face_count,
                    s.eyes_open_score, s.blink_detected, s.ear_min,
+                   s.face_x, s.face_y, s.face_w, s.face_h,
                    s.clip_quality_score, s.luma_mean, s.exposure_flag,
                    s.junk_score, s.junk_category
             FROM burst_members m
@@ -674,6 +697,39 @@ class TriageDB:
             item["is_user_override"] = bool(item["is_user_override"])
             item["is_favorite"] = bool(item["is_favorite"])
             item["blink_detected"] = bool(item["blink_detected"])
+            fx = item.pop("face_x", None)
+            fy = item.pop("face_y", None)
+            fw = item.pop("face_w", None)
+            fh = item.pop("face_h", None)
+            if (
+                fx is not None
+                and fy is not None
+                and fw is not None
+                and fh is not None
+                and float(fw) > 0.0
+                and float(fh) > 0.0
+            ):
+                item["face_bbox"] = {
+                    "x": float(fx),
+                    "y": float(fy),
+                    "w": float(fw),
+                    "h": float(fh),
+                }
+            else:
+                item["face_bbox"] = None
+
+            raw_meta_str = item.pop("raw_meta_json", None) or "{}"
+            try:
+                raw_meta = json.loads(raw_meta_str)
+            except ValueError:
+                raw_meta = {}
+            exif_info = raw_meta.get("exifInfo") if isinstance(raw_meta, dict) else None
+            if not isinstance(exif_info, dict):
+                exif_info = {}
+            item["exif_exposure_time"] = exif_info.get("exposureTime")
+            item["exif_iso"] = exif_info.get("iso")
+            item["exif_f_number"] = exif_info.get("fNumber")
+            item["exif_focal_length"] = exif_info.get("focalLength")
             by_group[item["group_id"]].append(item)
 
         items: list[dict[str, Any]] = []

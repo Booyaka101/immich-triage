@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import socket
 import threading
 import time
@@ -10,12 +11,13 @@ from pathlib import Path
 import httpx
 import pytest
 import uvicorn
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from immich_triage.client import ImmichAsset, ImmichClient
 from immich_triage.config import resolve_settings
 from immich_triage.db import AssetScoreRecord, BurstGroupRecord, BurstMemberRecord, TriageDB
-from immich_triage.server import create_app
+from immich_triage.server import _safe_thumb_file, create_app
 from tests.fixtures import (
     make_immich_asset_dto,
     make_meme_jpeg,
@@ -97,6 +99,10 @@ async def _seed_sample_db(db_path: Path, thumbs_dir: Path) -> None:
             junk_category=None,
             junk_reasons=[],
             composite_score=86.5,
+            face_x=0.31,
+            face_y=0.22,
+            face_w=0.36,
+            face_h=0.46,
         ),
         AssetScoreRecord(
             asset_id="11111111-1111-4111-8111-111111111102",
@@ -120,6 +126,10 @@ async def _seed_sample_db(db_path: Path, thumbs_dir: Path) -> None:
             junk_category="blurry",
             junk_reasons=["Low subject sharpness (22.0)"],
             composite_score=14.2,
+            face_x=0.34,
+            face_y=0.24,
+            face_w=0.35,
+            face_h=0.45,
         ),
         AssetScoreRecord(
             asset_id="11111111-1111-4111-8111-111111111103",
@@ -246,6 +256,19 @@ async def test_server_endpoints_and_safety_guards(tmp_path: Path) -> None:
         assert r_win.status_code == 200
         bursts_after = client.get("/api/bursts").json()
         assert bursts_after["items"][0]["winner_asset_id"] == "11111111-1111-4111-8111-111111111102"
+        members_by_id = {m["asset_id"]: m for m in bursts_after["items"][0]["members"]}
+        assert members_by_id["11111111-1111-4111-8111-111111111101"]["face_bbox"] == {
+            "x": 0.31,
+            "y": 0.22,
+            "w": 0.36,
+            "h": 0.46,
+        }
+        assert members_by_id["11111111-1111-4111-8111-111111111102"]["face_bbox"] == {
+            "x": 0.34,
+            "y": 0.24,
+            "w": 0.35,
+            "h": 0.45,
+        }
 
         # Trash must refuse without confirm_trash=True
         r_refused = client.post(
@@ -503,6 +526,344 @@ async def test_ui_keyboard_workflows_with_playwright(tmp_path: Path) -> None:
         pw_thread.start()
         pw_thread.join(timeout=45.0)
         assert not pw_thread.is_alive(), "Playwright browser test timed out"
+        if err_box:
+            raise err_box[0]
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+        await mock_client.close()
+
+
+@pytest.mark.asyncio
+async def test_fullsize_image_proxy_cache_lru_traversal_and_fallback(tmp_path: Path) -> None:
+    preview_bytes = make_sharp_portrait_jpeg(eyes_open=True)
+    full_a = b"\xff\xd8\xff\xe0" + (b"A" * 600)
+    full_b = b"\xff\xd8\xff\xe0" + (b"B" * 600)
+    full_c = b"\xff\xd8\xff\xe0" + (b"C" * 600)
+
+    # Cap allows two ~604-byte files (~1208 bytes), forcing LRU eviction on the third
+    settings = resolve_settings(
+        data_dir=tmp_path / "cache_data",
+        fullsize_cache_max_bytes=1300,
+    )
+    settings.thumbs_dir.mkdir(parents=True, exist_ok=True)
+    (settings.thumbs_dir / "asset-a.jpg").write_bytes(preview_bytes)
+    (settings.thumbs_dir / "asset-missing-full.jpg").write_bytes(preview_bytes)
+
+    mock_state = MockImmichState(
+        assets=[
+            make_immich_asset_dto("asset-a"),
+            make_immich_asset_dto("asset-b"),
+            make_immich_asset_dto("asset-c"),
+            make_immich_asset_dto("asset-missing-full"),
+        ],
+        thumbnails={
+            "asset-a": preview_bytes,
+            "asset-b": preview_bytes,
+            "asset-c": preview_bytes,
+        },
+        fullsize_thumbnails={
+            "asset-a": full_a,
+            "asset-b": full_b,
+            "asset-c": full_c,
+        },
+    )
+    mock_client = ImmichClient(
+        "http://mock.local",
+        mock_state.api_key,
+        transport=httpx.ASGITransport(app=create_mock_immich_app(mock_state)),
+    )
+    app = create_app(settings, dry_run=False, client_override=mock_client)
+
+    with TestClient(app) as client:
+        # 1. Path-traversal and invalid size rejection
+        for raw_bad in ("../secret", "..\\secret", "..", ".", "a/b", "foo.jpg"):
+            with pytest.raises(HTTPException) as exc_info:
+                _safe_thumb_file(settings.fullsize_cache_dir, raw_bad)
+            assert exc_info.value.status_code == 400
+        for bad_id in ("..%5Csecret", "..secret", "foo.bar", "a%20b"):
+            r_bad = client.get(f"/api/image/{bad_id}?size=fullsize")
+            assert r_bad.status_code == 400
+        r_slash = client.get("/api/image/..%2Fsecret?size=fullsize")
+        assert r_slash.status_code in (400, 404)
+        r_bad_size = client.get("/api/image/asset-a?size=original")
+        assert r_bad_size.status_code == 400
+
+        # 2. First fullsize fetch caches on disk under fullsize_cache; second request serves from disk
+        r1 = client.get("/api/image/asset-a?size=fullsize")
+        assert r1.status_code == 200
+        assert r1.content == full_a
+        assert "X-Immich-Triage-Fallback" not in r1.headers
+        assert (settings.fullsize_cache_dir / "asset-a.jpg").exists()
+
+        req_count_before = len(mock_state.recorded_requests)
+        r1_cached = client.get("/api/image/asset-a?size=fullsize")
+        assert r1_cached.status_code == 200
+        assert r1_cached.content == full_a
+        assert len(mock_state.recorded_requests) == req_count_before
+
+        # 3. LRU eviction: make asset-a older, add asset-b, touch asset-a via hit, then add asset-c -> asset-b evicted
+        cache_a = settings.fullsize_cache_dir / "asset-a.jpg"
+        os.utime(cache_a, (1_700_000_000, 1_700_000_000))
+        r_b = client.get("/api/image/asset-b?size=fullsize")
+        assert r_b.status_code == 200
+        cache_b = settings.fullsize_cache_dir / "asset-b.jpg"
+        os.utime(cache_b, (1_700_000_010, 1_700_000_010))
+
+        # Access asset-a again so its mtime refreshes to newest (making asset-b the LRU victim)
+        r_a_hit = client.get("/api/image/asset-a?size=fullsize")
+        assert r_a_hit.status_code == 200
+
+        r_c = client.get("/api/image/asset-c?size=fullsize")
+        assert r_c.status_code == 200
+        assert r_c.content == full_c
+        assert cache_a.exists()
+        assert (settings.fullsize_cache_dir / "asset-c.jpg").exists()
+        assert not cache_b.exists()
+        cached_total = sum(p.stat().st_size for p in settings.fullsize_cache_dir.iterdir() if p.is_file())
+        assert cached_total <= 1300
+
+        # 4. Immich 404 on fullsize falls back to cached preview with X-Immich-Triage-Fallback: preview
+        r_404_fb = client.get("/api/image/asset-missing-full?size=fullsize")
+        assert r_404_fb.status_code == 200
+        assert r_404_fb.content == preview_bytes
+        assert r_404_fb.headers.get("X-Immich-Triage-Fallback") == "preview"
+
+        # 5. Immich 400 on fullsize also falls back to cached preview
+        mock_state.fullsize_status_code = 400
+        (settings.fullsize_cache_dir / "asset-a.jpg").unlink(missing_ok=True)
+        r_400_fb = client.get("/api/image/asset-a?size=fullsize")
+        assert r_400_fb.status_code == 200
+        assert r_400_fb.content == preview_bytes
+        assert r_400_fb.headers.get("X-Immich-Triage-Fallback") == "preview"
+
+    await mock_client.close()
+
+    # 6. Offline mode (client is None) falls back to cached preview with header, 404 when absent
+    offline_settings = resolve_settings(data_dir=tmp_path / "offline_data")
+    offline_settings.thumbs_dir.mkdir(parents=True, exist_ok=True)
+    (offline_settings.thumbs_dir / "asset-offline.jpg").write_bytes(preview_bytes)
+    offline_app = create_app(offline_settings, dry_run=False, client_override=None)
+    with TestClient(offline_app) as offline_client:
+        r_off = offline_client.get("/api/image/asset-offline?size=fullsize")
+        assert r_off.status_code == 200
+        assert r_off.content == preview_bytes
+        assert r_off.headers.get("X-Immich-Triage-Fallback") == "preview"
+
+        r_off_missing = offline_client.get("/api/image/asset-none?size=fullsize")
+        assert r_off_missing.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_ui_loupe_worked_example_with_playwright(tmp_path: Path) -> None:
+    playwright_sync = pytest.importorskip("playwright.sync_api")
+
+    settings = resolve_settings(data_dir=tmp_path / "loupe_data")
+    settings.thumbs_dir.mkdir(parents=True, exist_ok=True)
+
+    shot_ids = [f"22222222-2222-4222-8222-22222222220{i}" for i in range(1, 6)]
+    full_img_open = make_sharp_portrait_jpeg(eyes_open=True)
+    full_img_blink = make_sharp_portrait_jpeg(eyes_open=False)
+    full_img_blur = make_motion_blurred_jpeg(19)
+
+    shot_bytes = [full_img_open, full_img_blink, full_img_open, full_img_blur, full_img_blur]
+    for sid, raw in zip(shot_ids, shot_bytes, strict=True):
+        (settings.thumbs_dir / f"{sid}.jpg").write_bytes(raw)
+
+    dtos = []
+    for idx, sid in enumerate(shot_ids, start=1):
+        dto = make_immich_asset_dto(
+            sid,
+            file_name=f"PORTRAIT_0{idx}.jpg",
+            file_created_at=f"2026-11-10T14:00:0{idx}.000Z",
+            width=720,
+            height=720,
+            file_size=4_200_000 - idx * 150_000,
+        )
+        dto["exifInfo"]["exposureTime"] = f"1/{500 - idx * 50}"
+        dto["exifInfo"]["iso"] = 100 * idx
+        dto["exifInfo"]["fNumber"] = 1.8
+        dtos.append(dto)
+
+    face_boxes = [
+        (0.30, 0.20, 0.36, 0.46),
+        (0.35, 0.22, 0.36, 0.46),
+        (0.26, 0.19, 0.36, 0.46),
+        (0.33, 0.25, 0.34, 0.44),
+        (0.31, 0.21, 0.35, 0.45),
+    ]
+    scores = [
+        AssetScoreRecord(
+            asset_id=sid,
+            model_key="ViT-B-32:test",
+            sharpness_subject=220.0 - idx * 25.0,
+            sharpness_global=180.0 - idx * 20.0,
+            face_count=1,
+            eyes_open_score=0.2 if idx == 2 else 0.92,
+            blink_detected=(idx == 2),
+            ear_min=0.11 if idx == 2 else 0.33,
+            clip_quality_score=0.90 - idx * 0.05,
+            luma_mean=135.0,
+            dark_clip_ratio=0.01,
+            bright_clip_ratio=0.01,
+            exposure_flag="ok",
+            meme_score=0.02,
+            screenshot_score=0.01,
+            receipt_score=0.01,
+            document_score=0.01,
+            junk_score=0.0,
+            junk_category=None,
+            junk_reasons=[],
+            composite_score=92.0 - idx * 8.0,
+            face_x=fb[0],
+            face_y=fb[1],
+            face_w=fb[2],
+            face_h=fb[3],
+        )
+        for idx, (sid, fb) in enumerate(zip(shot_ids, face_boxes, strict=True), start=1)
+    ]
+    burst = BurstGroupRecord(
+        group_id="dup:five-shot-portrait",
+        source="immich_duplicate",
+        winner_asset_id=shot_ids[0],
+        members=[
+            BurstMemberRecord(
+                asset_id=sid,
+                rank=idx,
+                composite_score=92.0 - idx * 8.0,
+                is_winner=(idx == 1),
+                is_user_override=False,
+                reasons=["KEEP #1 best frame"] if idx == 1 else [f"Candidate #{idx}"],
+            )
+            for idx, sid in enumerate(shot_ids, start=1)
+        ],
+    )
+    async with TriageDB(settings.db_path) as db:
+        await db.upsert_assets([ImmichAsset.from_api(d) for d in dtos])
+        await db.upsert_scores(scores)
+        await db.replace_burst_groups([burst])
+
+    mock_state = MockImmichState(
+        assets=dtos,
+        thumbnails=dict(zip(shot_ids, shot_bytes, strict=True)),
+        fullsize_thumbnails=dict(zip(shot_ids, shot_bytes, strict=True)),
+    )
+    mock_client = ImmichClient(
+        "http://mock.local",
+        mock_state.api_key,
+        transport=httpx.ASGITransport(app=create_mock_immich_app(mock_state)),
+    )
+    app = create_app(settings, dry_run=False, client_override=mock_client)
+
+    port = _find_free_port()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+
+    deadline = time.time() + 10.0
+    while not server.started and time.time() < deadline:
+        time.sleep(0.05)
+    assert server.started
+
+    def _drive_loupe() -> None:
+        errors: list[str] = []
+        with playwright_sync.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page(viewport={"width": 1440, "height": 900})
+            page.on("pageerror", lambda err: errors.append(f"pageerror: {err}"))
+            page.on(
+                "console",
+                lambda msg: errors.append(f"console.{msg.type}: {msg.text}")
+                if msg.type == "error"
+                else None,
+            )
+            page.goto(f"http://127.0.0.1:{port}", wait_until="networkidle")
+            page.wait_for_selector("#burst-grid .card")
+            assert page.locator("#burst-grid .card").count() == 5
+
+            # Worked example: press C -> opens darkroom loupe with fullsize + Face-Snap auto-enabled
+            page.keyboard.press("c")
+            page.wait_for_selector("#loupe-dialog[open]")
+            page.wait_for_function(
+                "document.getElementById('loupe-left-source').textContent === 'FULLSIZE' && "
+                "document.getElementById('loupe-right-source').textContent === 'FULLSIZE'"
+            )
+            assert page.locator("#loupe-face-snap").get_attribute("aria-pressed") == "true"
+            assert "PORTRAIT_01.jpg" in page.locator("#loupe-left-name").inner_text()
+            assert "PORTRAIT_02.jpg" in page.locator("#loupe-right-name").inner_text()
+            assert "1/450s" in page.locator("#loupe-delta-bar").inner_text()
+            assert "ISO 100" in page.locator("#loupe-delta-bar").inner_text()
+            assert page.locator("#loupe-filmstrip .filmstrip-item").count() == 5
+
+            # Verify synchronized pointer drag shifts both panes together by the same delta
+            left_tx_before = float(page.locator("#loupe-img-left").get_attribute("data-tx"))
+            right_tx_before = float(page.locator("#loupe-img-right").get_attribute("data-tx"))
+            vp_box = page.locator("#loupe-viewport-left").bounding_box()
+            assert vp_box is not None
+            cx = vp_box["x"] + vp_box["width"] / 2
+            cy = vp_box["y"] + vp_box["height"] / 2
+            page.mouse.move(cx, cy)
+            page.mouse.down()
+            page.mouse.move(cx + 60, cy + 25)
+            page.mouse.up()
+            page.wait_for_timeout(120)
+            left_tx_after = float(page.locator("#loupe-img-left").get_attribute("data-tx"))
+            right_tx_after = float(page.locator("#loupe-img-right").get_attribute("data-tx"))
+            assert abs((left_tx_after - left_tx_before) - 60.0) < 3.0
+            assert abs((right_tx_after - right_tx_before) - 60.0) < 3.0
+
+            # Toggle Face-Snap off and back on with F
+            page.keyboard.press("f")
+            page.wait_for_timeout(100)
+            assert page.locator("#loupe-face-snap").get_attribute("aria-pressed") == "false"
+            page.keyboard.press("f")
+            page.wait_for_timeout(100)
+            assert page.locator("#loupe-face-snap").get_attribute("aria-pressed") == "true"
+
+            # Step right with ArrowRight to #3
+            page.keyboard.press("ArrowRight")
+            page.wait_for_function(
+                "document.getElementById('loupe-right-name').textContent.includes('PORTRAIT_03.jpg') && "
+                "document.getElementById('loupe-right-source').textContent === 'FULLSIZE'"
+            )
+
+            # Press 1 to promote #3 to KEEP #1
+            page.keyboard.press("1")
+            page.wait_for_function(
+                "document.getElementById('loupe-left-name').textContent.includes('PORTRAIT_03.jpg')"
+            )
+
+            # Press D to verify Trash confirm modal opens on top, then cancel
+            page.keyboard.press("d")
+            page.wait_for_selector("#trash-dialog[open]")
+            page.click('#trash-dialog button[value="cancel"]')
+            page.wait_for_timeout(120)
+            assert page.locator("#loupe-dialog").is_visible()
+
+            # Press Esc to close loupe
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(150)
+            assert not page.locator("#loupe-dialog").is_visible()
+            # Main Burst Ranker reflects promoted winner #3
+            assert "PORTRAIT_03.jpg" in page.locator("#burst-grid .card.is-winner").inner_text()
+
+            browser.close()
+        assert not errors, f"Browser errors occurred: {errors}"
+
+    try:
+        err_box: list[BaseException] = []
+
+        def _runner() -> None:
+            try:
+                _drive_loupe()
+            except BaseException as exc:  # noqa: BLE001
+                err_box.append(exc)
+
+        pw_thread = threading.Thread(target=_runner)
+        pw_thread.start()
+        pw_thread.join(timeout=45.0)
+        assert not pw_thread.is_alive(), "Playwright loupe test timed out"
         if err_box:
             raise err_box[0]
     finally:

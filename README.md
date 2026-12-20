@@ -19,7 +19,8 @@ Immich's built-in duplicate detector groups visually similar shots and defaults 
 - **Burst Best-Shot Ranker & Native Immich Stacks**: Merges Immich duplicate groups with narrow-timestamp (`<= 10s`) CLIP similarity clusters, crowns `KEEP #1`, supports 1-click loser selection or `Keep All [X]` dismissal, and non-destructively stacks bursts via `POST /api/stacks` (`--stack-bursts` or UI `Stack group (KEEP #1 on top)`) with `KEEP #1` promoted to `primaryAssetId` and rollback via `immich-triage undo --action stack`.
 - **Live Photo & Existing-Stack Safety**: Parses `livePhotoVideoId` and `stack` metadata (`stack.id`, `stack.primaryAssetId`, `stackId`), preserves `type="IMAGE"` filtering, never feeds companion video IDs into `DELETE /api/assets`, surfaces companion warnings during mutations and in the Trash confirmation modal, and defaults to `--on-existing-stack skip` (or `--on-existing-stack merge` with child-orphan verification) so existing RAW+JPEG or multi-shot stacks are never split unexpectedly. Pass `--with-stacked` on `scan` when you also want Immich's hidden non-primary stack children returned by metadata search.
 - **Threshold calibration**: `immich-triage calibrate` sweeps thresholds against your existing Immich favorites/keeps vs archived/trashed photos in SQLite and can persist them to `data_dir/config.json`.
-- **Keyboard-driven FastAPI UI**: Review bursts and quarantined junk locally with `J`/`K` (next/prev), `1-9` (set winner), `S` (select losers), `X` (keep all in burst or toggle junk), `Q` (stage into `Triage: Review`), `A` (archive via `PATCH /api/assets` with `PUT` fallback), `D` (trash via `DELETE /api/assets` with `force=false` after confirmation), and `Stack group (KEEP #1 on top)` (`POST /api/actions` with `action="stack"`), plus one-click `Undo Stack` / `Undo Archive` (`POST /api/undo`), with `LIVE PHOTO`, `STACK PRIMARY`, and `STACKED` badges.
+- **Face-Snapping Synchronized Full-Res Loupe**: Open any burst in a full-viewport 50/50 darkroom comparison `<dialog>` with `Compare (C)`. The left pane pins `KEEP #1` while the right pane steps through candidates (`ArrowLeft`/`ArrowRight` or compact filmstrip), fetching on-demand full-resolution images (`GET /api/image/{id}?size=fullsize`) backed by a bounded 128 MB on-disk LRU cache (`data_dir/fullsize_cache`, with automatic cached preview fallback and `FULLSIZE`/`PREVIEW` badges). Auto-enabled `Face-Snap (F)` zooms each primary face to ~45% pane height using each frame's persisted `face_bbox` center while syncing relative user pan deltas across `Fit (0)`, `100%`, `200%`, `400%`, wheel zoom, and pointer drag, alongside a live sharpness/eyes/EXIF/file-size delta bar and instant `1` (promote), `A` (archive), and `D` (Trash confirm) hotkeys.
+- **Keyboard-driven FastAPI UI**: Review bursts and quarantined junk locally with `J`/`K` (next/prev), `C` (Side-by-Side Compare Loupe), `1-9` (set winner), `S` (select losers), `X` (keep all in burst or toggle junk), `Q` (stage into `Triage: Review`), `A` (archive via `PATCH /api/assets` with `PUT` fallback), `D` (trash via `DELETE /api/assets` with `force=false` after confirmation), and `Stack group (KEEP #1 on top)` (`POST /api/actions` with `action="stack"`), plus one-click `Undo Stack` / `Undo Archive` (`POST /api/undo`), with `LIVE PHOTO`, `STACK PRIMARY`, and `STACKED` badges.
 
 ![Burst Ranker UI](https://raw.githubusercontent.com/Booyaka101/immich-triage/main/docs/burst_ranker.png)
 
@@ -60,7 +61,7 @@ immich-triage doctor
 Example output:
 
 ```text
-immich-triage 1.1.0 | Python 3.11.9
+immich-triage 1.2.0 | Python 3.11.9
 GPU:        NVIDIA GeForce RTX 4090
 SQLite DB:  OK (C:\Users\you\AppData\Local\ImmichTriage\triage.db)
 Face Model: OK (Ready)
@@ -150,7 +151,8 @@ All options work via CLI flags, environment variables, or `data_dir/config.json`
 
 - `IMMICH_URL` / `--url`: Base URL of your Immich server (e.g. `http://localhost:2283`).
 - `IMMICH_API_KEY` / `--api-key`: Immich API key sent via `X-Api-Key`.
-- `IMMICH_TRIAGE_DATA_DIR` / `--data-dir`: Local folder for `triage.db`, `config.json`, cached thumbnails, and face models (default `%LOCALAPPDATA%/ImmichTriage` on Windows, `~/.local/share/ImmichTriage` on Linux/macOS).
+- `IMMICH_TRIAGE_DATA_DIR` / `--data-dir`: Local folder for `triage.db`, `config.json`, cached thumbnails, on-demand `fullsize_cache`, and face models (default `%LOCALAPPDATA%/ImmichTriage` on Windows, `~/.local/share/ImmichTriage` on Linux/macOS).
+- `IMMICH_TRIAGE_FULLSIZE_CACHE_MB`: Maximum size in MiB for the on-demand `fullsize_cache` LRU directory used by the Compare Loupe (default `128`).
 - `IMMICH_TRIAGE_CLIP_MODEL` / `IMMICH_TRIAGE_CLIP_PRETRAINED`: OpenCLIP model and checkpoint (default `ViT-B-32` / `laion2b_s34b_b79k`).
 - `IMMICH_TRIAGE_DEVICE` / `--device`: `auto`, `cuda`, or `cpu`.
 - `IMMICH_TRIAGE_OFFLINE` / `--offline`: Skip HuggingFace Hub and face-model downloads once weights are cached locally.
@@ -174,7 +176,7 @@ docker run --rm -p 8765:8765 \
 
 ## Limitations
 
-- Scoring operates on Immich `preview` thumbnails rather than full RAW/original files, so subtle micro-focus differences at 100% sensor zoom may not appear if both frames look crisp at preview resolution.
+- Automated scoring operates on Immich `preview` thumbnails rather than full RAW/original files, so subtle micro-focus differences at 100% sensor zoom may not appear in initial ranking scores; press `C` in Burst Ranker to inspect frames side-by-side at full resolution (`size=fullsize`) with Face-Snap before deciding.
 - Zero-shot OpenCLIP thresholds are calibrated against mixed real photos and synthetic fixtures. Libraries heavy in downloaded camera photos without EXIF or text-heavy street scenes should run `immich-triage calibrate --save` or set `--allow-camera` / `--ignore-album`.
 - MediaPipe `FaceLandmarker` downloads `face_landmarker.task` (~3.8 MB) on first scan if not already present. When unavailable, `immich-triage` falls back to ONNX Runtime YuNet (`face_detection_yunet_2026may.onnx`, ~230 KB, CUDA or CPU execution provider) with eye-patch openness estimation, and then to CPU OpenCV Haar face boxes if offline without cached models.
 - Request and response DTOs were verified against the Immich OpenAPI specification (`POST /api/stacks`, `GET /api/stacks/{id}`, `DELETE /api/stacks`, `DELETE /api/stacks/{id}`, `AssetResponseDto.livePhotoVideoId`, and `AssetStackResponseDto`), while end-to-end `1.1.0` execution ran against a local HTTP mock Immich server without modifying a live personal Immich library.
@@ -183,4 +185,4 @@ docker run --rm -p 8765:8765 \
 
 ## First distribution step
 
-Publish `immich-triage` 1.1.0 to PyPI and share the `immich-triage scan --stack-bursts --dry-run` workflow and updated screenshots in [immich-app/immich Discussion #25050](https://github.com/immich-app/immich/discussions/25050), where users are already asking for a safe blurry/dark/screenshot cleanup tool.
+Publish `immich-triage` 1.2.0 to PyPI and share the `immich-triage scan --stack-bursts --dry-run` and Side-by-Side Full-Res Loupe workflow in [immich-app/immich Discussion #25050](https://github.com/immich-app/immich/discussions/25050), where users are already asking for a safe blurry/dark/screenshot cleanup tool.

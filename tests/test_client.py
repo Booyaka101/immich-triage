@@ -105,6 +105,18 @@ async def test_client_auth_rate_limit_and_actions() -> None:
         assert thumbs["11111111-1111-4111-8111-111111111111"] == jpg
         assert isinstance(thumbs["missing-id"], ImmichApiError)
 
+        # fetch_thumbnail validates size in {'thumbnail', 'preview', 'fullsize'}
+        full_jpg = await client.fetch_thumbnail(
+            "11111111-1111-4111-8111-111111111111", size="fullsize"
+        )
+        assert full_jpg == jpg
+        assert any(
+            req[1] == "/api/assets/11111111-1111-4111-8111-111111111111/thumbnail?size=fullsize"
+            for req in state.recorded_requests
+        )
+        with pytest.raises(ValueError, match="Unsupported thumbnail size"):
+            await client.fetch_thumbnail("11111111-1111-4111-8111-111111111111", size="original")
+
         alb = await client.ensure_album_and_add(
             "Triage: Review", ["22222222-2222-4222-8222-222222222222"]
         )

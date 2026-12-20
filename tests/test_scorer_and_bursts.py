@@ -18,6 +18,7 @@ from immich_triage.scorer import (
     FaceAnalyzer,
     PhotoScorer,
     _classify_junk,
+    normalize_primary_face_bbox,
     release_cached_models,
 )
 from tests.fixtures import (
@@ -119,6 +120,24 @@ def test_scorer_classifies_fixtures_and_protects_bokeh(tmp_path: Path) -> None:
             assert by_id["sharp_open"].blink_detected is False
             assert by_id["blink"].blink_detected is True
             assert by_id["sharp_open"].eyes_open_score > by_id["blink"].eyes_open_score
+            for key in ("sharp_open", "blink"):
+                rec = by_id[key]
+                assert rec.face_x is not None and 0.0 <= rec.face_x <= 1.0
+                assert rec.face_y is not None and 0.0 <= rec.face_y <= 1.0
+                assert rec.face_w is not None and 0.0 < rec.face_w <= 1.0
+                assert rec.face_h is not None and 0.0 < rec.face_h <= 1.0
+                assert rec.face_x + rec.face_w <= 1.000001
+                assert rec.face_y + rec.face_h <= 1.000001
+
+        assert by_id["black"].face_count == 0
+        assert (
+            by_id["black"].face_x is None
+            and by_id["black"].face_y is None
+            and by_id["black"].face_w is None
+            and by_id["black"].face_h is None
+        )
+        assert by_id["bokeh_flower"].face_count == 0
+        assert by_id["bokeh_flower"].face_x is None
 
         assert by_id["blur"].junk_category == "blurry"
         assert by_id["blur"].sharpness_subject < by_id["sharp_open"].sharpness_subject * 0.2
@@ -304,6 +323,25 @@ def test_classify_junk_threshold_and_allow_camera_regression(tmp_path: Path) -> 
         camera_allowed=True,
     )
     assert cat_allowed is None and score_allowed == 0.0
+
+
+def test_normalize_primary_face_bbox_clamping_and_zero_faces() -> None:
+    assert normalize_primary_face_bbox([], 1000, 800) is None
+    assert normalize_primary_face_bbox([(100, 100, 100, 200)], 1000, 800) is None
+    assert normalize_primary_face_bbox([(100, 100, 200, 200)], 0, 800) is None
+
+    # Selects largest face among multiple boxes and normalizes to [0.0, 1.0]
+    boxes = [
+        (50, 50, 150, 150),       # 100x100 = 10_000
+        (200, 100, 600, 500),     # 400x400 = 160_000 (largest)
+        (700, 200, 850, 350),     # 150x150 = 22_500
+    ]
+    bbox = normalize_primary_face_bbox(boxes, 1000, 800)
+    assert bbox == (0.2, 0.125, 0.4, 0.5)
+
+    # Clamps out-of-frame pixel coordinates into [0.0, 1.0]
+    clamped = normalize_primary_face_bbox([(-40, -20, 1200, 900)], 1000, 800)
+    assert clamped == (0.0, 0.0, 1.0, 1.0)
 
 
 def test_release_cached_models_preserves_mediapipe_when_requested() -> None:
