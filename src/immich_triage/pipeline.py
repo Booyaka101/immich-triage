@@ -14,7 +14,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from immich_triage.bursts import cluster_and_rank_bursts
+from immich_triage.bursts import (
+    apply_tier2_tiebreaker_to_group,
+    cluster_and_rank_bursts,
+    needs_tier2_tiebreaker,
+    plan_best_eyes_composite,
+)
 from immich_triage.client import DuplicateGroup, ExifInfo, ImmichApiError, ImmichAsset, ImmichClient
 from immich_triage.config import TriageSettings, save_saved_config
 from immich_triage.db import BurstGroupRecord, TriageDB, utc_now_iso
@@ -103,6 +108,10 @@ class ScanReport:
     errors: list[str] = field(default_factory=list)
     burst_summaries: list[dict[str, Any]] = field(default_factory=list)
     junk_summaries: list[dict[str, Any]] = field(default_factory=list)
+    tier2_tiebreakers_run: int = 0
+    tier2_swaps: int = 0
+    composites_created: int = 0
+    composite_results: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -360,6 +369,216 @@ def _safe_thumb_path(thumbs_dir: Path, asset_id: str) -> Path:
     return thumbs_dir / f"{safe_name}.jpg"
 
 
+def _extract_normalized_face_bbox(
+    row: dict[str, Any] | None,
+) -> tuple[float, float, float, float] | None:
+    if not row:
+        return None
+    vals = (row.get("face_x"), row.get("face_y"), row.get("face_w"), row.get("face_h"))
+    if any(v is None for v in vals):
+        return None
+    fx, fy, fw, fh = (float(v) for v in vals)
+    if fw <= 0.0 or fh <= 0.0:
+        return None
+    return (fx, fy, fw, fh)
+
+
+async def _run_tier2_focus_tiebreakers(
+    groups: list[BurstGroupRecord],
+    asset_lookup: dict[str, dict[str, Any]],
+    client: ImmichClient,
+    settings: TriageSettings,
+    *,
+    emit: Callable[[str], None] | None = None,
+) -> tuple[list[BurstGroupRecord], int, int]:
+    """Invoke Tier-2 full-res ROI Tenengrad/PSF focus tiebreaker strictly when top-2 gap < threshold."""
+    threshold = float(settings.tier2_score_gap_threshold)
+    qualifying: dict[int, float] = {}
+    needed_ids: list[str] = []
+    seen_ids: set[str] = set()
+
+    for idx, group in enumerate(groups):
+        should_run, gap = needs_tier2_tiebreaker(group, score_gap_threshold=threshold)
+        if not should_run:
+            continue
+        qualifying[idx] = gap
+        for member in group.members[:2]:
+            if member.asset_id not in seen_ids:
+                seen_ids.add(member.asset_id)
+                needed_ids.append(member.asset_id)
+
+    if not qualifying:
+        return groups, 0, 0
+
+    if emit is not None:
+        emit(
+            f"Running Tier-2 full-res ROI focus tiebreaker on {len(qualifying)} close burst(s) "
+            f"({len(needed_ids)} top-2 frames)..."
+        )
+
+    fetched_full = await client.fetch_thumbnails_many(
+        needed_ids,
+        concurrency=settings.concurrency,
+        size="fullsize",
+    )
+
+    from immich_triage.scorer import compare_fullres_focus_pair
+
+    updated = list(groups)
+    tiebreakers_run = 0
+    swaps = 0
+    for idx, gap in qualifying.items():
+        group = updated[idx]
+        first_id = group.members[0].asset_id
+        second_id = group.members[1].asset_id
+        bytes_a = fetched_full.get(first_id)
+        bytes_b = fetched_full.get(second_id)
+        if not (isinstance(bytes_a, bytes) and bytes_a and isinstance(bytes_b, bytes) and bytes_b):
+            fallback_tb = {
+                "applied": False,
+                "swapped": False,
+                "winner_asset_id": first_id,
+                "runner_up_asset_id": second_id,
+                "initial_score_gap": round(gap, 4),
+                "focus_margin": 0.0,
+                "reason": "fullsize unavailable for top-2 tiebreaker",
+                "metrics": {},
+            }
+            updated[idx] = apply_tier2_tiebreaker_to_group(group, fallback_tb)
+            continue
+
+        row_a = asset_lookup.get(first_id)
+        row_b = asset_lookup.get(second_id)
+        try:
+            tb_res = compare_fullres_focus_pair(
+                first_id,
+                bytes_a,
+                second_id,
+                bytes_b,
+                initial_score_gap=gap,
+                face_qa_a=row_a.get("face_qa") if row_a else None,
+                face_qa_b=row_b.get("face_qa") if row_b else None,
+                face_bbox_a=_extract_normalized_face_bbox(row_a),
+                face_bbox_b=_extract_normalized_face_bbox(row_b),
+                score_gap_threshold=threshold,
+            )
+        except Exception as exc:  # noqa: BLE001
+            fallback_tb = {
+                "applied": False,
+                "swapped": False,
+                "winner_asset_id": first_id,
+                "runner_up_asset_id": second_id,
+                "initial_score_gap": round(gap, 4),
+                "focus_margin": 0.0,
+                "reason": f"tier2 focus evaluation failed ({exc})",
+                "metrics": {},
+            }
+            updated[idx] = apply_tier2_tiebreaker_to_group(group, fallback_tb)
+            continue
+
+        updated[idx] = apply_tier2_tiebreaker_to_group(group, tb_res)
+        if tb_res.applied:
+            tiebreakers_run += 1
+            if tb_res.swapped:
+                swaps += 1
+
+    return updated, tiebreakers_run, swaps
+
+
+async def _load_local_or_remote_image_bytes(
+    asset_id: str,
+    settings: TriageSettings,
+    client: ImmichClient | None,
+) -> bytes | None:
+    thumb_path = _safe_thumb_path(settings.thumbs_dir, asset_id)
+    if thumb_path.exists():
+        try:
+            data = thumb_path.read_bytes()
+            if data:
+                return data
+        except OSError:
+            pass
+    if client is None:
+        return None
+    try:
+        return await client.fetch_thumbnail(asset_id, size="preview")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+async def _run_opt_in_best_eyes_composites(
+    active_groups: list[BurstGroupRecord],
+    asset_lookup: dict[str, dict[str, Any]],
+    db: TriageDB,
+    client: ImmichClient | None,
+    settings: TriageSettings,
+    *,
+    dry_run: bool = False,
+    emit: Callable[[str], None] | None = None,
+) -> tuple[int, list[dict[str, Any]]]:
+    """Generate opt-in local Poisson-blended best-eyes composites when a burst winner has a blink."""
+    from PIL import Image
+
+    from immich_triage.scorer import composite_best_eyes
+
+    created = 0
+    results: list[dict[str, Any]] = []
+    for group in active_groups:
+        plan = plan_best_eyes_composite(group, asset_lookup)
+        if plan is None:
+            continue
+        base_id, donor_ids = plan
+        base_bytes = await _load_local_or_remote_image_bytes(base_id, settings, client)
+        if not base_bytes:
+            continue
+
+        donor_tuples: list[tuple[str, bytes, list[dict[str, Any]]]] = []
+        for donor_id in donor_ids:
+            donor_bytes = await _load_local_or_remote_image_bytes(donor_id, settings, client)
+            if not donor_bytes:
+                continue
+            donor_qa = (asset_lookup.get(donor_id) or {}).get("face_qa") or []
+            if donor_qa:
+                donor_tuples.append((donor_id, donor_bytes, donor_qa))
+        if not donor_tuples:
+            continue
+
+        base_qa = (asset_lookup.get(base_id) or {}).get("face_qa") or []
+        comp_res = composite_best_eyes(
+            base_id,
+            base_bytes,
+            base_qa,
+            donor_tuples,
+            enabled=True,
+        )
+        if not comp_res.applied or comp_res.image_rgb is None:
+            continue
+
+        safe_gid = "".join(ch for ch in group.group_id if ch.isalnum() or ch in ("-", "_")) or "burst"
+        out_path = settings.composites_dir / f"{safe_gid}_best_eyes.jpg"
+        if not dry_run:
+            settings.composites_dir.mkdir(parents=True, exist_ok=True)
+            Image.fromarray(comp_res.image_rgb).save(out_path, format="JPEG", quality=95)
+            comp_res.output_path = str(out_path)
+            if emit is not None:
+                emit(f"Saved opt-in best-eyes composite for {group.group_id} -> {out_path}")
+
+        meta = comp_res.to_metadata_dict()
+        group.composite = meta
+        await db.update_burst_composite(group.group_id, meta)
+        created += 1
+        results.append(
+            {
+                "group_id": group.group_id,
+                "status": "would_create" if dry_run else "created",
+                "planned_output_path": str(out_path),
+                **meta,
+            }
+        )
+
+    return created, results
+
+
 def _score_batch_sync(
     settings: TriageSettings,
     ready_items: list[tuple[ImmichAsset, bytes]],
@@ -509,6 +728,7 @@ async def run_scan(
     on_existing_stack: str = "skip",
     include_archived: bool = False,
     with_stacked: bool = False,
+    best_eyes_composite: bool | None = None,
     use_executor: bool = False,
     progress_cb: Callable[[str], None] | None = None,
     client_override: ImmichClient | None = None,
@@ -691,14 +911,40 @@ async def run_scan(
                     ignored_asset_ids=ignored_asset_ids,
                 )
 
+            asset_lookup = {str(r["id"]): r for r in scored_rows}
             groups: list[BurstGroupRecord] = cluster_and_rank_bursts(
                 scored_rows,
                 duplicates,
                 window_seconds=settings.burst_window_seconds,
                 clip_threshold=settings.burst_clip_threshold,
             )
+            groups, tier2_tiebreakers_run, tier2_swaps = await _run_tier2_focus_tiebreakers(
+                groups,
+                asset_lookup,
+                client,
+                settings,
+                emit=_emit,
+            )
             groups = await db.replace_burst_groups(groups)
             active_groups = [g for g in groups if not g.dismissed]
+
+            effective_best_eyes = (
+                settings.best_eyes_composite
+                if best_eyes_composite is None
+                else bool(best_eyes_composite)
+            )
+            composites_created = 0
+            composite_results: list[dict[str, Any]] = []
+            if effective_best_eyes and active_groups:
+                composites_created, composite_results = await _run_opt_in_best_eyes_composites(
+                    active_groups,
+                    asset_lookup,
+                    db,
+                    client,
+                    settings,
+                    dry_run=dry_run,
+                    emit=_emit,
+                )
 
             loser_ids = [
                 m.asset_id for g in active_groups for m in g.members if not m.is_winner
@@ -718,7 +964,6 @@ async def run_scan(
             stack_results: list[dict[str, Any]] = []
             live_photo_warnings: list[str] = []
 
-            asset_lookup = {str(r["id"]): r for r in scored_rows}
             live_photo_assets = sum(
                 1 for r in scored_rows if r.get("live_photo_video_id")
             )
@@ -855,6 +1100,8 @@ async def run_scan(
                     "group_id": g.group_id,
                     "source": g.source,
                     "winner_asset_id": g.winner_asset_id,
+                    "tiebreaker": g.tiebreaker,
+                    "composite": g.composite,
                     "members": [
                         {
                             "asset_id": m.asset_id,
@@ -911,6 +1158,10 @@ async def run_scan(
                 errors=errors,
                 burst_summaries=burst_summaries,
                 junk_summaries=junk_summaries,
+                tier2_tiebreakers_run=tier2_tiebreakers_run,
+                tier2_swaps=tier2_swaps,
+                composites_created=composites_created,
+                composite_results=composite_results,
             )
         except Exception as exc:
             await db.record_scan_run(

@@ -78,6 +78,8 @@ class TriageSettings:
     device: str = "auto"
     offline: bool = False
     fullsize_cache_max_bytes: int = 128 * 1024 * 1024
+    tier2_score_gap_threshold: float = 8.0
+    best_eyes_composite: bool = False
 
     @property
     def db_path(self) -> Path:
@@ -90,6 +92,10 @@ class TriageSettings:
     @property
     def fullsize_cache_dir(self) -> Path:
         return self.data_dir / "fullsize_cache"
+
+    @property
+    def composites_dir(self) -> Path:
+        return self.data_dir / "composites"
 
     @property
     def models_dir(self) -> Path:
@@ -153,6 +159,8 @@ def resolve_settings(
     device: str | None = None,
     offline: bool | None = None,
     fullsize_cache_max_bytes: int | None = None,
+    tier2_score_gap_threshold: float | None = None,
+    best_eyes_composite: bool | None = None,
 ) -> TriageSettings:
     """Resolve settings from CLI overrides, env vars, data_dir/config.json, then defaults."""
     resolved_dir = Path(data_dir).expanduser() if data_dir else default_data_dir()
@@ -258,4 +266,19 @@ def resolve_settings(
         device=device or os.environ.get("IMMICH_TRIAGE_DEVICE") or defaults.device,
         offline=_pick_bool(offline, "IMMICH_TRIAGE_OFFLINE", "offline", defaults.offline),
         fullsize_cache_max_bytes=resolved_fullsize_cap,
+        tier2_score_gap_threshold=max(
+            0.0,
+            _pick_float(
+                tier2_score_gap_threshold,
+                "IMMICH_TRIAGE_TIER2_SCORE_GAP",
+                "tier2_score_gap_threshold",
+                defaults.tier2_score_gap_threshold,
+            ),
+        ),
+        best_eyes_composite=_pick_bool(
+            best_eyes_composite,
+            "IMMICH_TRIAGE_BEST_EYES_COMPOSITE",
+            "best_eyes_composite",
+            defaults.best_eyes_composite,
+        ),
     )

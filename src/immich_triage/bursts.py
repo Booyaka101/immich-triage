@@ -13,6 +13,9 @@ from immich_triage.client import DuplicateGroup
 from immich_triage.db import BurstGroupRecord, BurstMemberRecord
 
 NON_BURST_JUNK_CATEGORIES = frozenset({"meme", "screenshot", "receipt", "document"})
+TIER2_TIEBREAKER_SCORE_GAP = 8.0
+_EAR_BLINK_THRESHOLD = 0.165
+_EYES_OPEN_THRESHOLD = 0.55
 
 
 def _parse_timestamp_seconds(ts: str | None) -> float | None:
@@ -177,8 +180,89 @@ def _stable_burst_id(sorted_ids: list[str]) -> str:
     return f"burst:{digest}"
 
 
+def summarize_member_eyes(
+    member: dict[str, Any], *, open_threshold: float = _EYES_OPEN_THRESHOLD
+) -> dict[str, Any]:
+    """Compute worst-person eye openness and blink status using per-person 5-point face QA when present."""
+    raw_qa = member.get("face_qa")
+    if not isinstance(raw_qa, list):
+        raw_qa = member.get("faces") if isinstance(member.get("faces"), list) else []
+
+    per_person_open: list[float] = []
+    per_person_ears: list[float] = []
+    per_person_blinks: list[bool] = []
+
+    for face in raw_qa:
+        if not isinstance(face, dict):
+            continue
+        raw_ear = face.get("ear")
+        ear_val = (
+            float(raw_ear)
+            if isinstance(raw_ear, (int, float)) and not isinstance(raw_ear, bool) and math.isfinite(raw_ear)
+            else None
+        )
+        raw_open = face.get("eyes_open_score")
+        if (
+            isinstance(raw_open, (int, float))
+            and not isinstance(raw_open, bool)
+            and math.isfinite(raw_open)
+        ):
+            open_val = max(0.0, min(1.0, float(raw_open)))
+        elif ear_val is not None:
+            open_val = max(0.0, min(1.0, (ear_val - 0.12) / 0.14))
+        else:
+            open_val = 0.5
+        blink_val = bool(face.get("blink_detected")) or (
+            ear_val is not None and ear_val < _EAR_BLINK_THRESHOLD
+        ) or (open_val < 0.35)
+        per_person_open.append(open_val)
+        if ear_val is not None:
+            per_person_ears.append(ear_val)
+        per_person_blinks.append(blink_val)
+
+    if per_person_open:
+        face_count = max(int(member.get("face_count") or 0), len(per_person_open))
+        worst_open = min(per_person_open)
+        worst_ear = min(per_person_ears) if per_person_ears else member.get("ear_min")
+        blinking_count = sum(1 for b in per_person_blinks if b)
+        any_blink = blinking_count > 0
+        return {
+            "face_count": face_count,
+            "worst_eyes_open": worst_open,
+            "worst_ear": worst_ear,
+            "any_blink": any_blink,
+            "blinking_count": blinking_count,
+            "all_eyes_open": (not any_blink) and (worst_open >= open_threshold),
+            "has_per_person_qa": True,
+        }
+
+    face_count = int(member.get("face_count") or 0)
+    worst_open = max(0.0, min(1.0, float(member.get("eyes_open_score") or 0.5)))
+    raw_ear_min = member.get("ear_min")
+    worst_ear = (
+        float(raw_ear_min)
+        if isinstance(raw_ear_min, (int, float))
+        and not isinstance(raw_ear_min, bool)
+        and math.isfinite(raw_ear_min)
+        else None
+    )
+    any_blink = bool(member.get("blink_detected")) or (
+        face_count > 0 and worst_ear is not None and worst_ear < _EAR_BLINK_THRESHOLD
+    )
+    blinking_count = 1 if (face_count > 0 and any_blink) else 0
+    return {
+        "face_count": face_count,
+        "worst_eyes_open": worst_open,
+        "worst_ear": worst_ear,
+        "any_blink": any_blink,
+        "blinking_count": blinking_count,
+        "all_eyes_open": face_count > 0 and (not any_blink) and (worst_open >= open_threshold),
+        "has_per_person_qa": False,
+    }
+
+
 def rank_burst_members(members: list[dict[str, Any]]) -> list[BurstMemberRecord]:
-    """Score and rank burst candidates so the sharpest open-eyed frame crowns #1."""
+    """Score and rank burst candidates by sharpness and worst-person eyes-open quality."""
     max_subj = max((float(m.get("sharpness_subject") or 0.0) for m in members), default=0.0)
     max_subj = max(max_subj, 1.0)
     max_pixels = max(
@@ -188,28 +272,46 @@ def rank_burst_members(members: list[dict[str, Any]]) -> list[BurstMemberRecord]
     max_pixels = max(max_pixels, 1)
     max_bytes = max((int(m.get("file_size_bytes") or 0) for m in members), default=1)
     max_bytes = max(max_bytes, 1)
-    group_has_faces = any(int(m.get("face_count") or 0) > 0 for m in members)
 
-    scored_rows: list[tuple[float, str, dict[str, Any]]] = []
+    eye_by_id: dict[str, dict[str, Any]] = {
+        str(m["id"]): summarize_member_eyes(m) for m in members
+    }
+    max_group_faces = max((info["face_count"] for info in eye_by_id.values()), default=0)
+    group_has_faces = max_group_faces > 0
+    is_multi_person = max_group_faces >= 2
+
+    scored_rows: list[tuple[float, str, dict[str, Any], dict[str, Any]]] = []
     for m in members:
+        aid = str(m["id"])
+        eye_info = eye_by_id[aid]
         subj = float(m.get("sharpness_subject") or 0.0)
         rel_sharp = subj / max_subj
         abs_sharp_bonus = min(8.0, math.log1p(max(0.0, subj)) * 0.9)
         clip_q = float(m.get("clip_quality_score") or 0.5)
-        face_count = int(m.get("face_count") or 0)
-        eyes_open = float(m.get("eyes_open_score") or 0.5)
-        blink = bool(m.get("blink_detected"))
+        face_count = int(eye_info["face_count"])
+        worst_eyes_open = float(eye_info["worst_eyes_open"])
+        blink = bool(eye_info["any_blink"])
+        blinking_count = int(eye_info["blinking_count"])
         exposure_flag = str(m.get("exposure_flag") or "ok")
 
         score = rel_sharp * 48.0 + abs_sharp_bonus + clip_q * 18.0
 
         if face_count > 0:
-            score += eyes_open * 18.0
-            if blink:
-                score -= 26.0
+            if is_multi_person:
+                # Multi-person burst: rank by worst-person eyes-open so a single blink cannot beat all-open.
+                score += worst_eyes_open * 24.0
+                if blink:
+                    score -= 32.0 + 6.0 * max(0, blinking_count - 1)
+                missing_faces = max(0, max_group_faces - face_count)
+                if missing_faces > 0:
+                    score -= 5.0 * min(3, missing_faces)
+            else:
+                score += worst_eyes_open * 18.0
+                if blink:
+                    score -= 26.0
         elif group_has_faces:
             # A group with detected faces in another frame likely blurred/turned away here.
-            score -= 6.0
+            score -= 6.0 if not is_multi_person else 10.0
 
         if exposure_flag in ("underexposed", "overexposed"):
             score -= 42.0
@@ -223,7 +325,7 @@ def rank_burst_members(members: list[dict[str, Any]]) -> list[BurstMemberRecord]
         if m.get("is_favorite"):
             score += 5.0
 
-        scored_rows.append((round(score, 4), str(m["id"]), m))
+        scored_rows.append((round(score, 4), aid, m, eye_info))
 
     scored_rows.sort(key=lambda item: (-item[0], item[1]))
     winner_subj = float(scored_rows[0][2].get("sharpness_subject") or 0.0)
@@ -232,12 +334,13 @@ def rank_burst_members(members: list[dict[str, Any]]) -> list[BurstMemberRecord]
     )
 
     ranked: list[BurstMemberRecord] = []
-    for rank, (score, asset_id, m) in enumerate(scored_rows, start=1):
+    for rank, (score, asset_id, m, eye_info) in enumerate(scored_rows, start=1):
         reasons = _build_member_reasons(
             m,
             rank=rank,
             winner_subj=winner_subj,
             winner_pixels=winner_pixels,
+            eye_info=eye_info,
         )
         ranked.append(
             BurstMemberRecord(
@@ -258,19 +361,28 @@ def _build_member_reasons(
     rank: int,
     winner_subj: float,
     winner_pixels: int,
+    eye_info: dict[str, Any] | None = None,
 ) -> list[str]:
     reasons: list[str] = []
+    info = eye_info or summarize_member_eyes(member)
     subj = float(member.get("sharpness_subject") or 0.0)
-    face_count = int(member.get("face_count") or 0)
-    blink = bool(member.get("blink_detected"))
-    ear_min = member.get("ear_min")
+    face_count = int(info["face_count"])
+    blink = bool(info["any_blink"])
+    blinking_count = int(info["blinking_count"])
+    ear_min = info["worst_ear"]
+    worst_open = float(info["worst_eyes_open"])
     exposure = str(member.get("exposure_flag") or "ok")
     pixels = int(member.get("width") or 0) * int(member.get("height") or 0)
 
     if rank == 1:
         reasons.append("KEEP #1 best frame")
         if face_count > 0 and not blink:
-            if ear_min is not None:
+            if face_count >= 2:
+                if ear_min is not None:
+                    reasons.append(f"All {face_count} eyes open (worst EAR {ear_min:.2f})")
+                else:
+                    reasons.append(f"All {face_count} eyes open (worst {worst_open:.2f})")
+            elif ear_min is not None:
                 reasons.append(f"Eyes open (EAR {ear_min:.2f})")
             else:
                 reasons.append("Eyes open")
@@ -281,7 +393,14 @@ def _build_member_reasons(
         return reasons
 
     if blink:
-        if ear_min is not None:
+        if face_count >= 2:
+            if ear_min is not None:
+                reasons.append(
+                    f"Blink detected ({blinking_count}/{face_count} person(s), worst EAR {ear_min:.2f})"
+                )
+            else:
+                reasons.append(f"Blink detected ({blinking_count}/{face_count} person(s))")
+        elif ear_min is not None:
             reasons.append(f"Blink detected (EAR {ear_min:.2f})")
         else:
             reasons.append("Blink / closed eyes")
@@ -299,3 +418,154 @@ def _build_member_reasons(
     if not reasons:
         reasons.append("Near-duplicate frame")
     return reasons
+
+
+def needs_tier2_tiebreaker(
+    group: BurstGroupRecord,
+    *,
+    score_gap_threshold: float = TIER2_TIEBREAKER_SCORE_GAP,
+) -> tuple[bool, float]:
+    """Return (should_invoke, score_gap), gating strictly on top-2 score_gap < threshold."""
+    if len(group.members) < 2:
+        return False, float("inf")
+    gap = max(0.0, float(group.members[0].composite_score - group.members[1].composite_score))
+    return (gap < float(score_gap_threshold)), round(gap, 4)
+
+
+def apply_tier2_tiebreaker_to_group(
+    group: BurstGroupRecord, tiebreaker_result: Any
+) -> BurstGroupRecord:
+    """Attach Tier-2 tiebreaker diagnostics and swap top-2 ranks deterministically when needed."""
+    tb_dict = (
+        tiebreaker_result.to_dict()
+        if hasattr(tiebreaker_result, "to_dict")
+        else dict(tiebreaker_result)
+    )
+    if len(group.members) < 2 or not tb_dict.get("applied"):
+        return BurstGroupRecord(
+            group_id=group.group_id,
+            source=group.source,
+            winner_asset_id=group.winner_asset_id,
+            members=list(group.members),
+            dismissed=group.dismissed,
+            tiebreaker=tb_dict,
+            composite=group.composite,
+        )
+
+    metrics = tb_dict.get("metrics") or {}
+    swapped = bool(tb_dict.get("swapped"))
+    first = group.members[0]
+    second = group.members[1]
+    rest = list(group.members[2:])
+
+    if swapped:
+        win_m = metrics.get(second.asset_id) or {}
+        los_m = metrics.get(first.asset_id) or {}
+        win_note = (
+            f"Tier-2 full-res ROI focus winner "
+            f"(Tenengrad {float(win_m.get('tenengrad', 0.0)):.0f}, "
+            f"PSF {float(win_m.get('psf_blur_width', 0.0)):.2f}px)"
+        )
+        los_note = (
+            f"Tier-2 full-res ROI softer focus "
+            f"(Tenengrad {float(los_m.get('tenengrad', 0.0)):.0f}, "
+            f"PSF {float(los_m.get('psf_blur_width', 0.0)):.2f}px)"
+        )
+        promoted_reasons = ["KEEP #1 best frame", win_note] + [
+            r for r in second.reasons if r != "KEEP #1 best frame" and not r.startswith("Near-duplicate")
+        ]
+        demoted_reasons = [los_note] + [
+            r for r in first.reasons if r != "KEEP #1 best frame"
+        ]
+        new_members = [
+            BurstMemberRecord(
+                asset_id=second.asset_id,
+                rank=1,
+                composite_score=second.composite_score,
+                is_winner=True,
+                is_user_override=False,
+                reasons=promoted_reasons,
+            ),
+            BurstMemberRecord(
+                asset_id=first.asset_id,
+                rank=2,
+                composite_score=first.composite_score,
+                is_winner=False,
+                is_user_override=False,
+                reasons=demoted_reasons,
+            ),
+            *rest,
+        ]
+        new_winner_id = second.asset_id
+    else:
+        win_m = metrics.get(first.asset_id) or {}
+        win_note = (
+            f"Tier-2 full-res ROI focus confirmed "
+            f"(Tenengrad {float(win_m.get('tenengrad', 0.0)):.0f}, "
+            f"PSF {float(win_m.get('psf_blur_width', 0.0)):.2f}px)"
+        )
+        new_members = [
+            BurstMemberRecord(
+                asset_id=first.asset_id,
+                rank=first.rank,
+                composite_score=first.composite_score,
+                is_winner=first.is_winner,
+                is_user_override=first.is_user_override,
+                reasons=[*first.reasons, win_note],
+            ),
+            second,
+            *rest,
+        ]
+        new_winner_id = group.winner_asset_id
+
+    return BurstGroupRecord(
+        group_id=group.group_id,
+        source=group.source,
+        winner_asset_id=new_winner_id,
+        members=new_members,
+        dismissed=group.dismissed,
+        tiebreaker=tb_dict,
+        composite=group.composite,
+    )
+
+
+def plan_best_eyes_composite(
+    group: BurstGroupRecord,
+    asset_lookup: dict[str, dict[str, Any]],
+    *,
+    open_threshold: float = _EYES_OPEN_THRESHOLD,
+) -> tuple[str, list[str]] | None:
+    """Identify (base_asset_id, donor_asset_ids) when base frame has a blink fixable by burst donors."""
+    if len(group.members) < 2:
+        return None
+    base_id = group.winner_asset_id
+    base_row = asset_lookup.get(base_id)
+    if not base_row:
+        return None
+    base_qa = base_row.get("face_qa") or []
+    if not isinstance(base_qa, list) or not base_qa:
+        return None
+    base_eye = summarize_member_eyes(base_row, open_threshold=open_threshold)
+    if base_eye["all_eyes_open"]:
+        return None
+
+    donor_ids: list[str] = []
+    for member in group.members:
+        if member.asset_id == base_id:
+            continue
+        row = asset_lookup.get(member.asset_id)
+        if not row:
+            continue
+        qa = row.get("face_qa") or []
+        if not isinstance(qa, list) or not qa:
+            continue
+        # Any donor containing at least one open-eyed face is a viable candidate.
+        if any(
+            isinstance(f, dict)
+            and not bool(f.get("blink_detected"))
+            and float(f.get("eyes_open_score") or 0.0) >= open_threshold
+            for f in qa
+        ):
+            donor_ids.append(member.asset_id)
+
+    return (base_id, donor_ids) if donor_ids else None
