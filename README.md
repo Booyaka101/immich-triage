@@ -61,7 +61,7 @@ immich-triage doctor
 Example output:
 
 ```text
-immich-triage 1.2.0 | Python 3.11.9
+immich-triage 1.2.1 | Python 3.11.9
 GPU:        NVIDIA GeForce RTX 4090
 SQLite DB:  OK (C:\Users\you\AppData\Local\ImmichTriage\triage.db)
 Face Model: OK (Ready)
@@ -185,4 +185,4 @@ docker run --rm -p 8765:8765 \
 
 ## First distribution step
 
-Publish `immich-triage` 1.2.0 to PyPI and share the `immich-triage scan --stack-bursts --dry-run` and Side-by-Side Full-Res Loupe workflow in [immich-app/immich Discussion #25050](https://github.com/immich-app/immich/discussions/25050), where users are already asking for a safe blurry/dark/screenshot cleanup tool.
+Publish `immich-triage` 1.2.1 to PyPI and share the `immich-triage scan --stack-bursts --dry-run` and Side-by-Side Full-Res Loupe workflow in [immich-app/immich Discussion #25050](https://github.com/immich-app/immich/discussions/25050), where users are already asking for a safe blurry/dark/screenshot cleanup tool.
