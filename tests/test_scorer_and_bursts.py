@@ -343,6 +343,21 @@ def test_normalize_primary_face_bbox_clamping_and_zero_faces() -> None:
     clamped = normalize_primary_face_bbox([(-40, -20, 1200, 900)], 1000, 800)
     assert clamped == (0.0, 0.0, 1.0, 1.0)
 
+    # Inverted boxes and non-finite coordinates are safely ignored
+    assert normalize_primary_face_bbox([(300, 300, 100, 100)], 1000, 800) is None
+    non_finite = normalize_primary_face_bbox(
+        [(float("nan"), 0, 200, 200), (100, 100, 300, 300)],  # type: ignore[list-item]
+        1000,
+        800,
+    )
+    assert non_finite == (0.1, 0.125, 0.2, 0.25)
+
+    # Deterministic tie-breaking for equal-area faces: closest to image center regardless of order
+    edge_box = (0, 0, 200, 200)
+    center_box = (400, 300, 600, 500)
+    assert normalize_primary_face_bbox([edge_box, center_box], 1000, 800) == (0.4, 0.375, 0.2, 0.25)
+    assert normalize_primary_face_bbox([center_box, edge_box], 1000, 800) == (0.4, 0.375, 0.2, 0.25)
+
 
 def test_release_cached_models_preserves_mediapipe_when_requested() -> None:
     class _DummyLandmarker:

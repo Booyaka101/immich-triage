@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.1 - 2026-12-20
+
+Hardening fixes for the v1.2.0 Side-by-Side Synced Loupe, full-resolution image proxy cache, and face bounding box handling.
+
+- **Loupe state machine & UI fixes (`static/index.html`)**: Fixed Face-Snap/zoom state desync when stepping across mixed face and no-face burst frames so FIT mode never shifts off-center and stepping to a no-face candidate resets cleanly to FIT readout. Added horizontal+vertical Face-Snap bounds, clamped wheel `faceZoomFactor` to active zoom limits, fixed mixed/no-face delta bar labels (`No face right`, `No faces`, `Face on right`), protected active pane blob URLs from cache eviction, cleared stale `<img>` state on load errors, guarded rapid repeat `1`/`A`/`D` actions, restored dialog focus after Trash modal close, avoided hijacking `Space` on focused buttons or editable elements, hardened EXIF number formatting, and extracted `getLoupeWinnerAndCandidates()`.
+- **Full-res image proxy & cache hygiene (`server.py`, `config.py`)**: Returned `Cache-Control: no-store` on `X-Immich-Triage-Fallback: preview` responses so transient offline/404 fallbacks are never cached under `?size=fullsize`. Unified atomic writes via `_atomic_write_bytes()`, added monotonic nanosecond touch timestamps for deterministic Windows LRU eviction, extended remote preview fallback to `404` responses when local preview is uncached, enforced ASCII identifier checks in `_safe_thumb_file()`, guarded `IMMICH_TRIAGE_FULLSIZE_CACHE_MB` against non-finite values, added `config.json` `fullsize_cache_mb` support, and extracted `_resolve_model_path()`.
+- **Face bbox & SQLite coercion (`scorer.py`, `db.py`)**: Guarded `normalize_primary_face_bbox()` against non-finite inputs with deterministic center-proximity tie-breaking for equal-area faces, and validated finite `[0.0, 1.0]` face boxes plus typed EXIF numeric coercion in `TriageDB.list_burst_groups()`.
+
 ## 1.2.0 - 2026-12-20
 
 Face-Snapping Synchronized Full-Res Side-by-Side Loupe for pixel-level burst inspection.

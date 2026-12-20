@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -76,11 +77,14 @@ async def _translate_immich_errors():
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
+_LAST_TOUCH_NS = 0
+
+
 def _safe_thumb_file(thumbs_dir: Path, asset_id: str) -> Path:
     if (
         not asset_id
         or asset_id in (".", "..")
-        or any(not (ch.isalnum() or ch in ("-", "_")) for ch in asset_id)
+        or any(not (ch.isascii() and (ch.isalnum() or ch in ("-", "_"))) for ch in asset_id)
     ):
         raise HTTPException(status_code=400, detail="Invalid asset id.")
     base_dir = thumbs_dir.resolve()
@@ -99,9 +103,13 @@ def _sniff_image_media_type(data: bytes) -> str:
 
 
 def _image_response(data: bytes, *, fallback: str | None = None) -> Response:
-    headers = {"Cache-Control": "public, max-age=86400"}
     if fallback:
-        headers["X-Immich-Triage-Fallback"] = fallback
+        headers = {
+            "Cache-Control": "no-store",
+            "X-Immich-Triage-Fallback": fallback,
+        }
+    else:
+        headers = {"Cache-Control": "public, max-age=86400"}
     return Response(
         content=data,
         media_type=_sniff_image_media_type(data),
@@ -110,12 +118,27 @@ def _image_response(data: bytes, *, fallback: str | None = None) -> Response:
 
 
 def _touch_cache_file(path: Path) -> None:
+    global _LAST_TOUCH_NS
+    now_ns = max(time.time_ns(), _LAST_TOUCH_NS + 1)
+    _LAST_TOUCH_NS = now_ns
     with contextlib.suppress(OSError):
-        os.utime(path, None)
+        os.utime(path, ns=(now_ns, now_ns))
+
+
+def _atomic_write_bytes(target_path: Path, data: bytes) -> None:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.parent / f".{target_path.stem}.{uuid.uuid4().hex}.tmp"
+    try:
+        tmp_path.write_bytes(data)
+        tmp_path.replace(target_path)
+    finally:
+        if tmp_path.exists():
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
 
 
 def _evict_lru_cache(cache_dir: Path, max_bytes: int, *, preserve: Path | None = None) -> None:
-    if max_bytes <= 0 or not cache_dir.exists():
+    if not cache_dir.exists():
         return
     entries: list[tuple[int, int, Path]] = []
     total_bytes = 0
@@ -128,6 +151,11 @@ def _evict_lru_cache(cache_dir: Path, max_bytes: int, *, preserve: Path | None =
             continue
         total_bytes += st.st_size
         entries.append((st.st_mtime_ns, st.st_size, entry))
+    if max_bytes <= 0:
+        for _mtime_ns, _size, path in entries:
+            with contextlib.suppress(OSError):
+                path.unlink()
+        return
     if total_bytes <= max_bytes:
         return
     entries.sort(key=lambda item: (item[0], item[2].name))
@@ -145,17 +173,13 @@ def _evict_lru_cache(cache_dir: Path, max_bytes: int, *, preserve: Path | None =
 def _write_lru_cache_file(
     cache_dir: Path, target_path: Path, data: bytes, max_bytes: int
 ) -> None:
-    if max_bytes <= 0 or len(data) > max_bytes:
+    if max_bytes <= 0:
+        _evict_lru_cache(cache_dir, 0)
         return
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    tmp_path = cache_dir / f".{target_path.stem}.{uuid.uuid4().hex}.tmp"
-    try:
-        tmp_path.write_bytes(data)
-        tmp_path.replace(target_path)
-    finally:
-        if tmp_path.exists():
-            with contextlib.suppress(OSError):
-                tmp_path.unlink()
+    if len(data) > max_bytes:
+        return
+    _atomic_write_bytes(target_path, data)
+    _touch_cache_file(target_path)
     _evict_lru_cache(cache_dir, max_bytes, preserve=target_path)
 
 
@@ -178,8 +202,7 @@ async def _serve_preview_image(
     except (ImmichConnectionError, ImmichAuthError, ImmichRateLimitError) as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    settings.thumbs_dir.mkdir(parents=True, exist_ok=True)
-    thumb_path.write_bytes(data)
+    _atomic_write_bytes(thumb_path, data)
     return _image_response(data, fallback=fallback_header)
 
 
@@ -202,7 +225,7 @@ async def _fetch_with_preview_fallback(
         if exc.status_code in (400, 404):
             if preview_path.exists():
                 return None, _image_response(preview_path.read_bytes(), fallback="preview")
-            if exc.status_code == 400 and size == "fullsize":
+            if size == "fullsize":
                 return None, await _serve_preview_image(
                     asset_id, settings, client, fallback_header="preview"
                 )
