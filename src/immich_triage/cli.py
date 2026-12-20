@@ -298,6 +298,21 @@ def scan(
         bool | None,
         typer.Option("--offline/--no-offline", help="Skip HuggingFace and face model network downloads."),
     ] = None,
+    tier2_score_gap: Annotated[
+        float | None,
+        typer.Option(
+            "--tier2-score-gap",
+            min=0.0,
+            help="Invoke Tier-2 full-res ROI focus tiebreaker only when burst top-2 gap is strictly below this threshold (default 8.0).",
+        ),
+    ] = None,
+    best_eyes_composite: Annotated[
+        bool | None,
+        typer.Option(
+            "--best-eyes-composite/--no-best-eyes-composite",
+            help="Opt-in local Poisson-blended best-eyes composite when a burst winner has a blink fixable from another burst frame (disabled by default).",
+        ),
+    ] = None,
     json_out: Annotated[bool, typer.Option("--json", help="Emit JSON summary.")] = False,
 ) -> None:
     """Scan Immich photos, score blur/blinks/exposure/memes on GPU, and rank burst groups."""
@@ -318,6 +333,8 @@ def scan(
         ignore_albums=ignore_album,
         device=device,
         offline=offline,
+        tier2_score_gap_threshold=tier2_score_gap,
+        best_eyes_composite=best_eyes_composite,
     )
 
     def _progress(msg: str) -> None:
@@ -339,6 +356,7 @@ def scan(
                 on_existing_stack=on_existing_stack.strip().lower(),
                 include_archived=include_archived,
                 with_stacked=with_stacked,
+                best_eyes_composite=best_eyes_composite,
                 progress_cb=_progress,
             )
         )
@@ -362,6 +380,14 @@ def scan(
         f"Bursts: {report.burst_groups} group(s), {report.burst_losers} loser(s) | "
         f"Junk flagged: {report.junk_flagged} {report.junk_by_category}"
     )
+    if report.tier2_tiebreakers_run > 0:
+        typer.echo(
+            f"Tier-2 ROI focus tiebreakers: {report.tier2_tiebreakers_run} evaluated, "
+            f"{report.tier2_swaps} winner swap(s)."
+        )
+    if report.composites_created > 0:
+        verb = "would be created" if report.dry_run else "created"
+        typer.echo(f"Best-eyes composites: {report.composites_created} {verb}.")
     if stage_album:
         verb = "Would stage" if report.dry_run else "Staged"
         typer.echo(f"{verb} {report.staged_count} asset(s) into '{settings.review_album_name}'.")

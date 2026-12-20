@@ -52,6 +52,7 @@ class AssetScoreRecord:
     face_y: float | None = None
     face_w: float | None = None
     face_h: float | None = None
+    face_qa: list[dict[str, Any]] | None = None
 
 
 @dataclass(slots=True)
@@ -71,6 +72,8 @@ class BurstGroupRecord:
     winner_asset_id: str
     members: list[BurstMemberRecord]
     dismissed: bool = False
+    tiebreaker: dict[str, Any] | None = None
+    composite: dict[str, Any] | None = None
 
 
 SCHEMA_SQL = """
@@ -129,7 +132,8 @@ CREATE TABLE IF NOT EXISTS asset_scores (
     face_x REAL,
     face_y REAL,
     face_w REAL,
-    face_h REAL
+    face_h REAL,
+    face_qa_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS burst_groups (
@@ -138,6 +142,8 @@ CREATE TABLE IF NOT EXISTS burst_groups (
     winner_asset_id TEXT NOT NULL,
     member_count INTEGER NOT NULL,
     dismissed INTEGER NOT NULL DEFAULT 0,
+    tiebreaker_json TEXT,
+    composite_json TEXT,
     created_at TEXT NOT NULL
 );
 
@@ -243,7 +249,10 @@ class TriageDB:
             await self._ensure_column("asset_scores", "face_y", "REAL")
             await self._ensure_column("asset_scores", "face_w", "REAL")
             await self._ensure_column("asset_scores", "face_h", "REAL")
+            await self._ensure_column("asset_scores", "face_qa_json", "TEXT NOT NULL DEFAULT '[]'")
             await self._ensure_column("burst_groups", "dismissed", "INTEGER NOT NULL DEFAULT 0")
+            await self._ensure_column("burst_groups", "tiebreaker_json", "TEXT")
+            await self._ensure_column("burst_groups", "composite_json", "TEXT")
             await self._conn.commit()
         except Exception:
             await self.close()
@@ -375,6 +384,7 @@ class TriageDB:
                 float(s.face_y) if s.face_y is not None else None,
                 float(s.face_w) if s.face_w is not None else None,
                 float(s.face_h) if s.face_h is not None else None,
+                json.dumps(s.face_qa or []),
             )
             for s in scores
         ]
@@ -386,8 +396,8 @@ class TriageDB:
                 luma_mean, dark_clip_ratio, bright_clip_ratio, exposure_flag,
                 meme_score, screenshot_score, receipt_score, document_score,
                 junk_score, junk_category, junk_reasons_json, composite_score, clip_embedding,
-                clip_probs_json, asset_updated_at, face_x, face_y, face_w, face_h
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                clip_probs_json, asset_updated_at, face_x, face_y, face_w, face_h, face_qa_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(asset_id) DO UPDATE SET
                 scored_at = excluded.scored_at,
                 model_key = excluded.model_key,
@@ -416,7 +426,8 @@ class TriageDB:
                 face_x = excluded.face_x,
                 face_y = excluded.face_y,
                 face_w = excluded.face_w,
-                face_h = excluded.face_h
+                face_h = excluded.face_h,
+                face_qa_json = excluded.face_qa_json
             """,
             rows,
         )
@@ -439,7 +450,7 @@ class TriageDB:
                    s.exposure_flag, s.meme_score, s.screenshot_score, s.receipt_score,
                    s.document_score, s.junk_score, s.junk_category, s.junk_reasons_json,
                    s.composite_score, s.clip_embedding, s.clip_probs_json,
-                   s.face_x, s.face_y, s.face_w, s.face_h
+                   s.face_x, s.face_y, s.face_w, s.face_h, s.face_qa_json
             FROM assets a
             JOIN asset_scores s ON s.asset_id = a.id
             {where}
@@ -452,6 +463,11 @@ class TriageDB:
             item = dict(row)
             item["junk_reasons"] = json.loads(item.pop("junk_reasons_json") or "[]")
             item["clip_probs"] = json.loads(item.pop("clip_probs_json") or "{}")
+            try:
+                raw_face_qa = json.loads(item.pop("face_qa_json", None) or "[]")
+                item["face_qa"] = raw_face_qa if isinstance(raw_face_qa, list) else []
+            except ValueError:
+                item["face_qa"] = []
             item["clip_embedding"] = decode_embedding(item.get("clip_embedding"))
             item["is_favorite"] = bool(item["is_favorite"])
             item["blink_detected"] = bool(item["blink_detected"])
@@ -544,7 +560,20 @@ class TriageDB:
 
             is_dismissed = 1 if dismissed_members.get(g.group_id) == member_ids else 0
             reconciled_members: list[BurstMemberRecord] = []
-            group_rows.append((g.group_id, g.source, winner_id, len(g.members), is_dismissed, now))
+            tiebreaker_json = json.dumps(g.tiebreaker) if g.tiebreaker is not None else None
+            composite_json = json.dumps(g.composite) if g.composite is not None else None
+            group_rows.append(
+                (
+                    g.group_id,
+                    g.source,
+                    winner_id,
+                    len(g.members),
+                    is_dismissed,
+                    tiebreaker_json,
+                    composite_json,
+                    now,
+                )
+            )
             for m in g.members:
                 is_win = m.asset_id == winner_id
                 is_ovr = bool(is_win and (override_used or m.is_user_override))
@@ -576,14 +605,19 @@ class TriageDB:
                     winner_asset_id=winner_id,
                     members=reconciled_members,
                     dismissed=bool(is_dismissed),
+                    tiebreaker=g.tiebreaker,
+                    composite=g.composite,
                 )
             )
 
         if group_rows:
             await self.conn.executemany(
                 """
-                INSERT INTO burst_groups (group_id, source, winner_asset_id, member_count, dismissed, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO burst_groups (
+                    group_id, source, winner_asset_id, member_count, dismissed,
+                    tiebreaker_json, composite_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 group_rows,
             )
@@ -613,6 +647,16 @@ class TriageDB:
         )
         await self.record_actions(member_ids, "keep", details={"dismissed_group": group_id})
         return member_ids
+
+    async def update_burst_composite(
+        self, group_id: str, composite: dict[str, Any] | None
+    ) -> None:
+        """Persist opt-in best-eyes composite metadata on an existing burst group row."""
+        await self.conn.execute(
+            "UPDATE burst_groups SET composite_json = ? WHERE group_id = ?",
+            (json.dumps(composite) if composite is not None else None, group_id),
+        )
+        await self.conn.commit()
 
     async def set_burst_winner(self, group_id: str, asset_id: str) -> bool:
         cursor = await self.conn.execute(
@@ -652,7 +696,8 @@ class TriageDB:
 
         grp_cur = await self.conn.execute(
             f"""
-            SELECT g.group_id, g.source, g.winner_asset_id, g.member_count, g.created_at
+            SELECT g.group_id, g.source, g.winner_asset_id, g.member_count,
+                   g.tiebreaker_json, g.composite_json, g.created_at
             FROM burst_groups g
             WHERE {where_sql}
             ORDER BY g.created_at DESC, g.group_id ASC
@@ -660,7 +705,20 @@ class TriageDB:
             """,
             (limit, offset),
         )
-        group_rows = [dict(r) for r in await grp_cur.fetchall()]
+        group_rows: list[dict[str, Any]] = []
+        for raw_g in await grp_cur.fetchall():
+            g_dict = dict(raw_g)
+            for col, out_key in (("tiebreaker_json", "tiebreaker"), ("composite_json", "composite")):
+                raw_json = g_dict.pop(col, None)
+                if raw_json:
+                    try:
+                        parsed = json.loads(raw_json)
+                        g_dict[out_key] = parsed if isinstance(parsed, dict) else None
+                    except ValueError:
+                        g_dict[out_key] = None
+                else:
+                    g_dict[out_key] = None
+            group_rows.append(g_dict)
         if not group_rows:
             return {"total": total, "items": []}
 

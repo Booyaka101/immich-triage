@@ -8,7 +8,7 @@ import math
 import os
 import re
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +34,11 @@ YUNET_ONNX_URL = (
 
 _LEFT_EYE_IDX = (33, 160, 158, 133, 153, 144)
 _RIGHT_EYE_IDX = (362, 385, 387, 263, 373, 380)
+_NOSE_TIP_IDX = 1
+_LEFT_MOUTH_IDX = 61
+_RIGHT_MOUTH_IDX = 291
+
+TIER2_TIEBREAKER_SCORE_GAP = 8.0
 
 _WHATSAPP_RE = re.compile(r"(?i)(?:-wa\d+|whatsapp|[/\\]whatsapp\b)")
 _SCREENSHOT_RE = re.compile(r"(?i)(?:screenshot|screen[_ -]?shot|screencap|screenclip|snip)")
@@ -99,6 +104,22 @@ _CLASS_PROMPTS: dict[str, list[str]] = {
 
 
 @dataclass(slots=True)
+class FaceLandmarkQA:
+    """Per-person 5-point face/eye landmark and eye-openness QA record."""
+
+    bbox: tuple[int, int, int, int]
+    left_eye: tuple[float, float]
+    right_eye: tuple[float, float]
+    nose: tuple[float, float]
+    left_mouth: tuple[float, float]
+    right_mouth: tuple[float, float]
+    eyes_open_score: float
+    blink_detected: bool
+    ear: float | None = None
+    person_index: int = 0
+
+
+@dataclass(slots=True)
 class FaceAnalysisResult:
     face_count: int
     face_boxes: list[tuple[int, int, int, int]]
@@ -106,6 +127,164 @@ class FaceAnalysisResult:
     blink_detected: bool
     ear_min: float | None
     backend: str
+    face_qa: list[FaceLandmarkQA] = field(default_factory=list)
+
+
+def _clamp_norm(val: float) -> float:
+    return round(max(0.0, min(1.0, float(val))), 6)
+
+
+def _normalize_point(pt: tuple[float, float], width: int, height: int) -> list[float]:
+    fw = float(max(1, width))
+    fh = float(max(1, height))
+    return [_clamp_norm(pt[0] / fw), _clamp_norm(pt[1] / fh)]
+
+
+def normalize_face_qa_records(
+    faces: list[FaceLandmarkQA], width: int, height: int
+) -> list[dict[str, Any]]:
+    """Serialize pixel-space FaceLandmarkQA items into normalized [0.0, 1.0] JSON-ready dicts."""
+    if not faces or width <= 0 or height <= 0:
+        return []
+    fw = float(width)
+    fh = float(height)
+    records: list[dict[str, Any]] = []
+    for idx, face in enumerate(faces):
+        x1, y1, x2, y2 = face.bbox
+        nx1 = _clamp_norm(x1 / fw)
+        ny1 = _clamp_norm(y1 / fh)
+        nx2 = _clamp_norm(x2 / fw)
+        ny2 = _clamp_norm(y2 / fh)
+        nw = round(max(0.0, nx2 - nx1), 6)
+        nh = round(max(0.0, ny2 - ny1), 6)
+        records.append(
+            {
+                "person_index": idx,
+                "bbox": [nx1, ny1, nw, nh],
+                "left_eye": _normalize_point(face.left_eye, width, height),
+                "right_eye": _normalize_point(face.right_eye, width, height),
+                "nose": _normalize_point(face.nose, width, height),
+                "left_mouth": _normalize_point(face.left_mouth, width, height),
+                "right_mouth": _normalize_point(face.right_mouth, width, height),
+                "eyes_open_score": round(float(np.clip(face.eyes_open_score, 0.0, 1.0)), 4),
+                "blink_detected": bool(face.blink_detected),
+                "ear": round(float(face.ear), 4) if face.ear is not None else None,
+            }
+        )
+    return records
+
+
+def _denorm_point(raw: Any, width: int, height: int) -> tuple[float, float] | None:
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+        return None
+    try:
+        x, y = float(raw[0]), float(raw[1])
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return None
+    # Treat values in [0, 1.0001] as normalized coordinates; larger values as pixel coordinates.
+    if 0.0 <= x <= 1.0001 and 0.0 <= y <= 1.0001:
+        return (max(0.0, min(float(width), x * width)), max(0.0, min(float(height), y * height)))
+    return (max(0.0, min(float(width), x)), max(0.0, min(float(height), y)))
+
+
+def denormalize_face_qa_records(
+    face_qa: list[dict[str, Any]] | list[FaceLandmarkQA] | None,
+    width: int,
+    height: int,
+) -> list[FaceLandmarkQA]:
+    """Convert normalized JSON face QA dicts (or FaceLandmarkQA objects) into pixel-space records."""
+    if not face_qa or width <= 0 or height <= 0:
+        return []
+    out: list[FaceLandmarkQA] = []
+    for idx, entry in enumerate(face_qa):
+        if isinstance(entry, FaceLandmarkQA):
+            out.append(entry)
+            continue
+        if not isinstance(entry, dict):
+            continue
+        le = _denorm_point(entry.get("left_eye"), width, height)
+        re = _denorm_point(entry.get("right_eye"), width, height)
+        if le is None or re is None:
+            continue
+        nose = _denorm_point(entry.get("nose"), width, height) or (
+            (le[0] + re[0]) * 0.5,
+            (le[1] + re[1]) * 0.5 + abs(re[0] - le[0]) * 0.45,
+        )
+        lm = _denorm_point(entry.get("left_mouth"), width, height) or (
+            le[0] + (re[0] - le[0]) * 0.15,
+            nose[1] + abs(re[0] - le[0]) * 0.45,
+        )
+        rm = _denorm_point(entry.get("right_mouth"), width, height) or (
+            re[0] - (re[0] - le[0]) * 0.15,
+            nose[1] + abs(re[0] - le[0]) * 0.45,
+        )
+        raw_bbox = entry.get("bbox")
+        if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) == 4:
+            bx, by, bw, bh = (float(raw_bbox[0]), float(raw_bbox[1]), float(raw_bbox[2]), float(raw_bbox[3]))
+            if 0.0 <= bx <= 1.0001 and 0.0 <= by <= 1.0001 and 0.0 < bw <= 1.0001 and 0.0 < bh <= 1.0001:
+                bbox = (
+                    max(0, int(round(bx * width))),
+                    max(0, int(round(by * height))),
+                    min(width, int(round((bx + bw) * width))),
+                    min(height, int(round((by + bh) * height))),
+                )
+            else:
+                # Accept pixel (x1, y1, x2, y2) if x2 > x1 and y2 > y1, else (x, y, w, h)
+                x2_px = bw if bw > bx else bx + bw
+                y2_px = bh if bh > by else by + bh
+                bbox = (
+                    max(0, int(round(bx))),
+                    max(0, int(round(by))),
+                    min(width, int(round(x2_px))),
+                    min(height, int(round(y2_px))),
+                )
+        else:
+            iod = max(8.0, math.hypot(re[0] - le[0], re[1] - le[1]))
+            cx = (le[0] + re[0]) * 0.5
+            cy = (le[1] + re[1]) * 0.5 + iod * 0.35
+            bbox = (
+                max(0, int(round(cx - iod * 1.1))),
+                max(0, int(round(cy - iod * 1.2))),
+                min(width, int(round(cx + iod * 1.1))),
+                min(height, int(round(cy + iod * 1.2))),
+            )
+        ear_raw = entry.get("ear")
+        ear_val = float(ear_raw) if isinstance(ear_raw, (int, float)) and math.isfinite(ear_raw) else None
+        raw_open = entry.get("eyes_open_score")
+        if isinstance(raw_open, (int, float)) and math.isfinite(raw_open):
+            eyes_open = float(np.clip(raw_open, 0.0, 1.0))
+        elif ear_val is not None:
+            eyes_open = float(np.clip((ear_val - 0.12) / 0.14, 0.0, 1.0))
+        else:
+            eyes_open = 0.5
+        blink = bool(entry.get("blink_detected")) or (ear_val is not None and ear_val < 0.165)
+        out.append(
+            FaceLandmarkQA(
+                bbox=bbox,
+                left_eye=le,
+                right_eye=re,
+                nose=nose,
+                left_mouth=lm,
+                right_mouth=rm,
+                eyes_open_score=eyes_open,
+                blink_detected=blink,
+                ear=ear_val,
+                person_index=int(entry.get("person_index", idx)),
+            )
+        )
+    return out
+
+
+def _sort_face_qa_left_to_right(faces: list[FaceLandmarkQA]) -> list[FaceLandmarkQA]:
+    ordered = sorted(
+        faces,
+        key=lambda f: ((f.bbox[0] + f.bbox[2]) * 0.5, (f.bbox[1] + f.bbox[3]) * 0.5),
+    )
+    for idx, f in enumerate(ordered):
+        f.person_index = idx
+    return ordered
 
 
 def normalize_primary_face_bbox(
@@ -281,18 +460,18 @@ def release_cached_models(*, include_mediapipe: bool = False) -> None:
 
 
 def _nms_boxes(
-    boxes: list[tuple[float, float, float, float, float, tuple[float, float], tuple[float, float]]],
+    boxes: list[tuple[Any, ...]],
     iou_threshold: float = 0.3,
-) -> list[tuple[float, float, float, float, float, tuple[float, float], tuple[float, float]]]:
+) -> list[tuple[Any, ...]]:
     ordered = sorted(boxes, key=lambda item: item[0], reverse=True)
-    kept: list[tuple[float, float, float, float, float, tuple[float, float], tuple[float, float]]] = []
+    kept: list[tuple[Any, ...]] = []
     for cand in ordered:
-        _, cx1, cy1, cw, ch, _, _ = cand
+        _, cx1, cy1, cw, ch, *_ = cand
         cx2, cy2 = cx1 + cw, cy1 + ch
         c_area = max(1e-6, cw * ch)
         overlap = False
         for prev in kept:
-            _, px1, py1, pw, ph, _, _ = prev
+            _, px1, py1, pw, ph, *_ = prev
             ix1 = max(cx1, px1)
             iy1 = max(cy1, py1)
             ix2 = min(cx2, px1 + pw)
@@ -340,9 +519,7 @@ class _OnnxYuNetFaceBackend:
             raw_outs = self.session.run(None, {self.input_name: inp})
         outs = dict(zip(self.output_names, raw_outs, strict=True))
 
-        raw_dets: list[
-            tuple[float, float, float, float, float, tuple[float, float], tuple[float, float]]
-        ] = []
+        raw_dets: list[tuple[Any, ...]] = []
         for stride in (8, 16, 32):
             cls_map = np.clip(outs[f"cls_{stride}"][0, :, 0], 0.0, 1.0)
             obj_map = np.clip(outs[f"obj_{stride}"][0, :, 0], 0.0, 1.0)
@@ -361,37 +538,50 @@ class _OnnxYuNetFaceBackend:
                 cy = (anchors[i, 1] + bbox[i, 1]) * stride / scale
                 bw = float(np.exp(bbox[i, 2]) * stride / scale)
                 bh = float(np.exp(bbox[i, 3]) * stride / scale)
-                re = (
-                    float((anchors[i, 0] + kps[i, 0]) * stride / scale),
-                    float((anchors[i, 1] + kps[i, 1]) * stride / scale),
+                kps5 = tuple(
+                    (
+                        float((anchors[i, 0] + kps[i, k_idx * 2]) * stride / scale),
+                        float((anchors[i, 1] + kps[i, k_idx * 2 + 1]) * stride / scale),
+                    )
+                    for k_idx in range(5)
                 )
-                le = (
-                    float((anchors[i, 0] + kps[i, 2]) * stride / scale),
-                    float((anchors[i, 1] + kps[i, 3]) * stride / scale),
-                )
-                raw_dets.append((float(sel_scores[i]), cx - bw / 2.0, cy - bh / 2.0, bw, bh, re, le))
+                raw_dets.append((float(sel_scores[i]), cx - bw / 2.0, cy - bh / 2.0, bw, bh, kps5))
 
         kept = _nms_boxes(raw_dets, iou_threshold=0.3)[:5]
         if not kept:
             return None
 
-        boxes: list[tuple[int, int, int, int]] = []
-        eye_open_vals: list[float] = []
-        any_blink = False
-        for _score, x1, y1, bw, bh, re, le in kept:
+        face_qa_list: list[FaceLandmarkQA] = []
+        for _score, x1, y1, bw, bh, kps5 in kept:
+            left_eye, right_eye, nose, left_mouth, right_mouth = kps5
             pad_x = int(bw * 0.12)
             pad_y = int(bh * 0.12)
             bx1 = max(0, int(x1) - pad_x)
             by1 = max(0, int(y1) - pad_y)
             bx2 = min(w, int(x1 + bw) + pad_x)
             by2 = min(h, int(y1 + bh) + pad_y)
-            boxes.append((bx1, by1, bx2, by2))
 
             open_score, blinked = self._estimate_eye_openness(
-                gray, int(x1), int(y1), bw, bh, re, le
+                gray, int(x1), int(y1), bw, bh, left_eye, right_eye
             )
-            eye_open_vals.append(open_score)
-            any_blink = any_blink or blinked
+            face_qa_list.append(
+                FaceLandmarkQA(
+                    bbox=(bx1, by1, bx2, by2),
+                    left_eye=left_eye,
+                    right_eye=right_eye,
+                    nose=nose,
+                    left_mouth=left_mouth,
+                    right_mouth=right_mouth,
+                    eyes_open_score=open_score,
+                    blink_detected=blinked,
+                    ear=None,
+                )
+            )
+
+        ordered_qa = _sort_face_qa_left_to_right(face_qa_list)
+        boxes = [f.bbox for f in ordered_qa]
+        eye_open_vals = [f.eyes_open_score for f in ordered_qa]
+        any_blink = any(f.blink_detected for f in ordered_qa)
 
         return FaceAnalysisResult(
             face_count=len(boxes),
@@ -400,6 +590,7 @@ class _OnnxYuNetFaceBackend:
             blink_detected=any_blink,
             ear_min=None,
             backend="onnxruntime",
+            face_qa=ordered_qa,
         )
 
     def _estimate_eye_openness(
@@ -521,9 +712,7 @@ class FaceAnalyzer:
             with _FACE_LOCK:
                 result = self._landmarker.detect(mp_img)
             if result.face_landmarks:
-                boxes: list[tuple[int, int, int, int]] = []
-                ears: list[float] = []
-                blink_probs: list[float] = []
+                face_qa_list: list[FaceLandmarkQA] = []
                 for idx, landmarks in enumerate(result.face_landmarks):
                     xs = [lm.x * width for lm in landmarks]
                     ys = [lm.y * height for lm in landmarks]
@@ -533,36 +722,58 @@ class FaceAnalyzer:
                     y2 = min(height, int(max(ys)))
                     pad_x = int((x2 - x1) * 0.12)
                     pad_y = int((y2 - y1) * 0.12)
-                    boxes.append(
-                        (
-                            max(0, x1 - pad_x),
-                            max(0, y1 - pad_y),
-                            min(width, x2 + pad_x),
-                            min(height, y2 + pad_y),
-                        )
+                    bbox = (
+                        max(0, x1 - pad_x),
+                        max(0, y1 - pad_y),
+                        min(width, x2 + pad_x),
+                        min(height, y2 + pad_y),
                     )
                     ear_l = _eye_aspect_ratio(landmarks, _LEFT_EYE_IDX, width, height)
                     ear_r = _eye_aspect_ratio(landmarks, _RIGHT_EYE_IDX, width, height)
-                    ears.append(min(ear_l, ear_r))
-
+                    person_ear = min(ear_l, ear_r)
+                    person_blink_prob = 0.0
                     if result.face_blendshapes and idx < len(result.face_blendshapes):
                         bs_map = {b.category_name: float(b.score) for b in result.face_blendshapes[idx]}
-                        blink_probs.append(
-                            max(bs_map.get("eyeBlinkLeft", 0.0), bs_map.get("eyeBlinkRight", 0.0))
+                        person_blink_prob = max(
+                            bs_map.get("eyeBlinkLeft", 0.0), bs_map.get("eyeBlinkRight", 0.0)
                         )
+                    ear_open = float(np.clip((person_ear - 0.12) / 0.14, 0.0, 1.0))
+                    bs_open = 1.0 - person_blink_prob
+                    person_eyes_open = float(np.clip(0.55 * bs_open + 0.45 * ear_open, 0.0, 1.0))
+                    person_blinked = (person_blink_prob >= 0.42) or (person_ear < 0.165)
 
+                    le_center = (
+                        float(sum(landmarks[i].x * width for i in _LEFT_EYE_IDX) / len(_LEFT_EYE_IDX)),
+                        float(sum(landmarks[i].y * height for i in _LEFT_EYE_IDX) / len(_LEFT_EYE_IDX)),
+                    )
+                    re_center = (
+                        float(sum(landmarks[i].x * width for i in _RIGHT_EYE_IDX) / len(_RIGHT_EYE_IDX)),
+                        float(sum(landmarks[i].y * height for i in _RIGHT_EYE_IDX) / len(_RIGHT_EYE_IDX)),
+                    )
+                    nose_pt = (landmarks[_NOSE_TIP_IDX].x * width, landmarks[_NOSE_TIP_IDX].y * height)
+                    lm_pt = (landmarks[_LEFT_MOUTH_IDX].x * width, landmarks[_LEFT_MOUTH_IDX].y * height)
+                    rm_pt = (landmarks[_RIGHT_MOUTH_IDX].x * width, landmarks[_RIGHT_MOUTH_IDX].y * height)
+
+                    face_qa_list.append(
+                        FaceLandmarkQA(
+                            bbox=bbox,
+                            left_eye=le_center,
+                            right_eye=re_center,
+                            nose=nose_pt,
+                            left_mouth=lm_pt,
+                            right_mouth=rm_pt,
+                            eyes_open_score=person_eyes_open,
+                            blink_detected=person_blinked,
+                            ear=person_ear,
+                        )
+                    )
+
+                ordered_qa = _sort_face_qa_left_to_right(face_qa_list)
+                boxes = [f.bbox for f in ordered_qa]
+                ears = [f.ear for f in ordered_qa if f.ear is not None]
                 ear_min = min(ears) if ears else None
-                max_blink_prob = max(blink_probs) if blink_probs else 0.0
-                ear_open = (
-                    float(np.clip((ear_min - 0.12) / 0.14, 0.0, 1.0))
-                    if ear_min is not None
-                    else 0.5
-                )
-                bs_open = 1.0 - max_blink_prob
-                eyes_open = float(np.clip(0.55 * bs_open + 0.45 * ear_open, 0.0, 1.0))
-                blink_detected = (max_blink_prob >= 0.42) or (
-                    ear_min is not None and ear_min < 0.165
-                )
+                eyes_open = min(f.eyes_open_score for f in ordered_qa)
+                blink_detected = any(f.blink_detected for f in ordered_qa)
                 return FaceAnalysisResult(
                     face_count=len(boxes),
                     face_boxes=boxes,
@@ -570,6 +781,7 @@ class FaceAnalyzer:
                     blink_detected=blink_detected,
                     ear_min=ear_min,
                     backend="mediapipe",
+                    face_qa=ordered_qa,
                 )
             return FaceAnalysisResult(
                 face_count=0,
@@ -600,14 +812,31 @@ class FaceAnalyzer:
                 gray, scaleFactor=1.1, minNeighbors=6, minSize=(min_face, min_face)
             )
             if len(detected) > 0:
-                boxes = [(int(x), int(y), int(x + w), int(y + h)) for (x, y, w, h) in detected]
+                haar_qa: list[FaceLandmarkQA] = []
+                for x, y, w_box, h_box in detected:
+                    x1, y1, x2, y2 = int(x), int(y), int(x + w_box), int(y + h_box)
+                    haar_qa.append(
+                        FaceLandmarkQA(
+                            bbox=(x1, y1, x2, y2),
+                            left_eye=(x1 + 0.32 * w_box, y1 + 0.38 * h_box),
+                            right_eye=(x1 + 0.68 * w_box, y1 + 0.38 * h_box),
+                            nose=(x1 + 0.50 * w_box, y1 + 0.56 * h_box),
+                            left_mouth=(x1 + 0.36 * w_box, y1 + 0.76 * h_box),
+                            right_mouth=(x1 + 0.64 * w_box, y1 + 0.76 * h_box),
+                            eyes_open_score=0.65,
+                            blink_detected=False,
+                            ear=None,
+                        )
+                    )
+                ordered_haar = _sort_face_qa_left_to_right(haar_qa)
                 return FaceAnalysisResult(
-                    face_count=len(boxes),
-                    face_boxes=boxes,
+                    face_count=len(ordered_haar),
+                    face_boxes=[f.bbox for f in ordered_haar],
                     eyes_open_score=0.65,
                     blink_detected=False,
                     ear_min=None,
                     backend="opencv_haar",
+                    face_qa=ordered_haar,
                 )
 
         return FaceAnalysisResult(
@@ -982,6 +1211,7 @@ class PhotoScorer:
                     face_y=face_y,
                     face_w=face_w,
                     face_h=face_h,
+                    face_qa=normalize_face_qa_records(face_res.face_qa, w, h),
                 )
             )
 
@@ -1179,3 +1409,732 @@ def _compute_composite_quality(
     if junk_category == "blurry":
         score -= 15.0
     return float(score)
+
+
+@dataclass(slots=True)
+class RoiFocusMetrics:
+    """Full-resolution ROI Tenengrad gradient energy and PSF blur-width focus metrics."""
+
+    tenengrad: float
+    psf_blur_width: float
+    psf_sharpness: float
+    focus_score: float
+    roi_source: str
+    roi_boxes: list[tuple[int, int, int, int]]
+    image_size: tuple[int, int]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tenengrad": round(self.tenengrad, 3),
+            "psf_blur_width": round(self.psf_blur_width, 4),
+            "psf_sharpness": round(self.psf_sharpness, 4),
+            "focus_score": round(self.focus_score, 4),
+            "roi_source": self.roi_source,
+            "roi_boxes": [list(box) for box in self.roi_boxes],
+            "image_size": list(self.image_size),
+        }
+
+
+@dataclass(slots=True)
+class Tier2TiebreakerResult:
+    """Deterministic Tier-2 full-resolution ROI focus tiebreaker decision."""
+
+    applied: bool
+    swapped: bool
+    winner_asset_id: str
+    runner_up_asset_id: str
+    initial_score_gap: float
+    focus_margin: float
+    reason: str
+    metrics: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "applied": self.applied,
+            "swapped": self.swapped,
+            "winner_asset_id": self.winner_asset_id,
+            "runner_up_asset_id": self.runner_up_asset_id,
+            "initial_score_gap": round(self.initial_score_gap, 4),
+            "focus_margin": round(self.focus_margin, 4),
+            "reason": self.reason,
+            "metrics": self.metrics,
+        }
+
+
+@dataclass(slots=True)
+class EyesCompositeResult:
+    """Result of an opt-in local Poisson-blended best-eyes burst composite."""
+
+    applied: bool
+    base_asset_id: str
+    donor_asset_ids: list[str]
+    transplanted_faces: list[dict[str, Any]]
+    method: str
+    reason: str
+    output_path: str | None = None
+    image_rgb: np.ndarray | None = None
+
+    def to_metadata_dict(self) -> dict[str, Any]:
+        return {
+            "applied": self.applied,
+            "base_asset_id": self.base_asset_id,
+            "donor_asset_ids": list(self.donor_asset_ids),
+            "transplanted_faces": list(self.transplanted_faces),
+            "method": self.method,
+            "reason": self.reason,
+            "output_path": self.output_path,
+        }
+
+
+def _decode_image_rgb(image: np.ndarray | bytes) -> np.ndarray:
+    """Decode raw image bytes or normalize a NumPy image array to contiguous uint8 RGB."""
+    if isinstance(image, (bytes, bytearray, memoryview)):
+        with Image.open(io.BytesIO(bytes(image))) as pil_img:
+            rgb = np.asarray(ImageOps.exif_transpose(pil_img).convert("RGB"), dtype=np.uint8)
+        return np.ascontiguousarray(rgb)
+    arr = np.asarray(image)
+    if arr.ndim == 2:
+        u8 = np.clip(arr, 0, 255).astype(np.uint8)
+        return np.ascontiguousarray(cv2.cvtColor(u8, cv2.COLOR_GRAY2RGB))
+    if arr.ndim == 3 and arr.shape[2] == 4:
+        u8 = np.clip(arr, 0, 255).astype(np.uint8)
+        return np.ascontiguousarray(cv2.cvtColor(u8, cv2.COLOR_RGBA2RGB))
+    if arr.ndim == 3 and arr.shape[2] == 3:
+        return np.ascontiguousarray(np.clip(arr, 0, 255).astype(np.uint8))
+    raise ValueError(f"Unsupported image array shape for RGB conversion: {arr.shape}")
+
+
+def _to_grayscale(image: np.ndarray | bytes) -> np.ndarray:
+    if isinstance(image, np.ndarray) and image.ndim == 2:
+        return np.ascontiguousarray(np.clip(image, 0, 255).astype(np.uint8))
+    rgb = _decode_image_rgb(image)
+    return cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+
+
+def _clamp_roi_box(
+    x1: float, y1: float, x2: float, y2: float, width: int, height: int
+) -> tuple[int, int, int, int] | None:
+    cx1 = max(0, min(width, int(round(x1))))
+    cy1 = max(0, min(height, int(round(y1))))
+    cx2 = max(0, min(width, int(round(x2))))
+    cy2 = max(0, min(height, int(round(y2))))
+    if cx2 - cx1 < 8 or cy2 - cy1 < 8:
+        return None
+    return (cx1, cy1, cx2, cy2)
+
+
+def extract_focus_rois(
+    gray: np.ndarray,
+    *,
+    face_boxes: list[tuple[int, int, int, int]] | None = None,
+    face_qa: list[dict[str, Any]] | list[FaceLandmarkQA] | None = None,
+    normalized_face_bbox: tuple[float, float, float, float] | None = None,
+) -> tuple[list[tuple[int, int, int, int]], str]:
+    """Select high-value focus ROIs: eye landmarks -> face boxes -> salient/center crop."""
+    h, w = gray.shape[:2]
+    if h < 8 or w < 8:
+        return [(0, 0, w, h)], "salient_center"
+
+    parsed_faces = denormalize_face_qa_records(face_qa, w, h)
+    eye_rois: list[tuple[int, int, int, int]] = []
+    for face in parsed_faces:
+        iod = math.hypot(
+            face.right_eye[0] - face.left_eye[0],
+            face.right_eye[1] - face.left_eye[1],
+        )
+        if iod < 4.0:
+            continue
+        rx = max(16.0, iod * 0.42)
+        ry = max(12.0, iod * 0.30)
+        for ex, ey in (face.left_eye, face.right_eye):
+            box = _clamp_roi_box(ex - rx, ey - ry, ex + rx, ey + ry, w, h)
+            if box is not None:
+                eye_rois.append(box)
+    if eye_rois:
+        return eye_rois, "eye_landmarks"
+
+    candidate_face_boxes: list[tuple[int, int, int, int]] = []
+    if face_boxes:
+        for x1, y1, x2, y2 in face_boxes:
+            box = _clamp_roi_box(x1, y1, x2, y2, w, h)
+            if box is not None:
+                candidate_face_boxes.append(box)
+    elif normalized_face_bbox is not None:
+        nx, ny, nw, nh = normalized_face_bbox
+        if all(math.isfinite(v) for v in (nx, ny, nw, nh)) and nw > 0.0 and nh > 0.0:
+            box = _clamp_roi_box(nx * w, ny * h, (nx + nw) * w, (ny + nh) * h, w, h)
+            if box is not None:
+                candidate_face_boxes.append(box)
+
+    if candidate_face_boxes:
+        eye_band_boxes: list[tuple[int, int, int, int]] = []
+        for x1, y1, x2, y2 in candidate_face_boxes:
+            bh = y2 - y1
+            if bh >= 32:
+                band = _clamp_roi_box(x1, y1 + bh * 0.12, x2, y1 + bh * 0.68, w, h)
+                eye_band_boxes.append(band or (x1, y1, x2, y2))
+            else:
+                eye_band_boxes.append((x1, y1, x2, y2))
+        return eye_band_boxes, "face_box"
+
+    # Fallback: center-weighted salient ROI across a 5x5 overlapping grid, or exact center crop.
+    gray_f = gray.astype(np.float32)
+    gx = cv2.Sobel(gray_f, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray_f, cv2.CV_32F, 0, 1, ksize=3)
+    grad_energy = gx * gx + gy * gy
+
+    crop_w = max(16, int(round(w * 0.36)))
+    crop_h = max(16, int(round(h * 0.36)))
+    xs = np.linspace(0, max(0, w - crop_w), 5)
+    ys = np.linspace(0, max(0, h - crop_h), 5)
+    img_cx, img_cy = w * 0.5, h * 0.5
+    best_score = 0.0
+    best_box: tuple[int, int, int, int] | None = None
+    for y_start in ys:
+        cy1 = int(round(y_start))
+        cy2 = min(h, cy1 + crop_h)
+        for x_start in xs:
+            cx1 = int(round(x_start))
+            cx2 = min(w, cx1 + crop_w)
+            if cx2 - cx1 < 8 or cy2 - cy1 < 8:
+                continue
+            dx = ((cx1 + cx2) * 0.5 - img_cx) / max(1.0, img_cx)
+            dy = ((cy1 + cy2) * 0.5 - img_cy) / max(1.0, img_cy)
+            center_weight = math.exp(-0.5 * ((dx / 0.65) ** 2 + (dy / 0.65) ** 2))
+            salience = float(grad_energy[cy1:cy2, cx1:cx2].mean()) * center_weight
+            if salience > best_score:
+                best_score = salience
+                best_box = (cx1, cy1, cx2, cy2)
+
+    if best_box is not None and best_score > 1e-3:
+        return [best_box], "salient_center"
+
+    cx1 = max(0, int(round(w * 0.30)))
+    cy1 = max(0, int(round(h * 0.30)))
+    cx2 = min(w, max(cx1 + 8, int(round(w * 0.70))))
+    cy2 = min(h, max(cy1 + 8, int(round(h * 0.70))))
+    return [(cx1, cy1, cx2, cy2)], "salient_center"
+
+
+def estimate_psf_blur_width(
+    roi_gray: np.ndarray, *, probe_sigma: float = 1.5
+) -> tuple[float, float]:
+    """Estimate contrast-invariant Gaussian PSF blur width (px) and sharpness score in (0, 1]."""
+    if roi_gray.size < 64 or roi_gray.shape[0] < 8 or roi_gray.shape[1] < 8:
+        return 16.0, round(1.0 / 17.0, 4)
+
+    roi_f = roi_gray.astype(np.float32)
+    gx_o = cv2.Sobel(roi_f, cv2.CV_32F, 1, 0, ksize=3)
+    gy_o = cv2.Sobel(roi_f, cv2.CV_32F, 0, 1, ksize=3)
+    mag_o = np.hypot(gx_o, gy_o)
+
+    max_mag = float(mag_o.max())
+    if max_mag < 1e-3:
+        return 16.0, round(1.0 / 17.0, 4)
+
+    reblurred = cv2.GaussianBlur(roi_f, (0, 0), sigmaX=probe_sigma, sigmaY=probe_sigma)
+    gx_r = cv2.Sobel(reblurred, cv2.CV_32F, 1, 0, ksize=3)
+    gy_r = cv2.Sobel(reblurred, cv2.CV_32F, 0, 1, ksize=3)
+    mag_r = np.hypot(gx_r, gy_r)
+
+    edge_thresh = max(float(np.percentile(mag_o, 85)), max_mag * 0.15)
+    edge_mask = mag_o >= edge_thresh
+    if int(edge_mask.sum()) < 4:
+        edge_mask = mag_o > 0
+
+    rms_o = float(np.sqrt(np.mean(mag_o[edge_mask] ** 2)))
+    rms_r = float(np.sqrt(np.mean(mag_r[edge_mask] ** 2)))
+    ratio = rms_o / max(rms_r, 1e-6)
+    if ratio <= 1.001:
+        psf_width = 16.0
+    else:
+        psf_width = float(np.clip(probe_sigma / math.sqrt(ratio * ratio - 1.0), 0.2, 16.0))
+    psf_sharpness = 1.0 / (1.0 + psf_width)
+    return round(psf_width, 4), round(psf_sharpness, 4)
+
+
+def measure_roi_focus(
+    image: np.ndarray | bytes,
+    *,
+    face_boxes: list[tuple[int, int, int, int]] | None = None,
+    face_qa: list[dict[str, Any]] | list[FaceLandmarkQA] | None = None,
+    normalized_face_bbox: tuple[float, float, float, float] | None = None,
+    roi_boxes_override: list[tuple[int, int, int, int]] | None = None,
+    roi_source_override: str | None = None,
+) -> RoiFocusMetrics:
+    """Measure Tenengrad gradient energy and PSF sharpness over high-value full-res ROIs."""
+    gray = _to_grayscale(image)
+    h, w = gray.shape[:2]
+    if roi_boxes_override:
+        rois = [
+            box
+            for x1, y1, x2, y2 in roi_boxes_override
+            if (box := _clamp_roi_box(x1, y1, x2, y2, w, h)) is not None
+        ]
+        roi_source = roi_source_override or "override"
+        if not rois:
+            rois, roi_source = extract_focus_rois(
+                gray,
+                face_boxes=face_boxes,
+                face_qa=face_qa,
+                normalized_face_bbox=normalized_face_bbox,
+            )
+    else:
+        rois, roi_source = extract_focus_rois(
+            gray,
+            face_boxes=face_boxes,
+            face_qa=face_qa,
+            normalized_face_bbox=normalized_face_bbox,
+        )
+
+    ten_vals: list[float] = []
+    psf_widths: list[float] = []
+    for x1, y1, x2, y2 in rois:
+        patch = gray[y1:y2, x1:x2]
+        if patch.size < 16:
+            continue
+        patch_f = patch.astype(np.float32)
+        gx = cv2.Sobel(patch_f, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(patch_f, cv2.CV_32F, 0, 1, ksize=3)
+        ten_vals.append(float(np.mean(gx * gx + gy * gy)))
+        psf_w, _ = estimate_psf_blur_width(patch)
+        psf_widths.append(psf_w)
+
+    tenengrad = float(sum(ten_vals) / len(ten_vals)) if ten_vals else 0.0
+    psf_blur_width = float(sum(psf_widths) / len(psf_widths)) if psf_widths else 16.0
+    psf_sharpness = 1.0 / (1.0 + psf_blur_width)
+    focus_score = 0.60 * math.log1p(max(0.0, tenengrad)) + 0.40 * (psf_sharpness * 10.0)
+    return RoiFocusMetrics(
+        tenengrad=round(tenengrad, 3),
+        psf_blur_width=round(psf_blur_width, 4),
+        psf_sharpness=round(psf_sharpness, 4),
+        focus_score=round(focus_score, 4),
+        roi_source=roi_source,
+        roi_boxes=rois,
+        image_size=(w, h),
+    )
+
+
+def compare_fullres_focus_pair(
+    asset_a_id: str,
+    image_a: np.ndarray | bytes,
+    asset_b_id: str,
+    image_b: np.ndarray | bytes,
+    *,
+    initial_score_gap: float,
+    face_qa_a: list[dict[str, Any]] | list[FaceLandmarkQA] | None = None,
+    face_qa_b: list[dict[str, Any]] | list[FaceLandmarkQA] | None = None,
+    face_bbox_a: tuple[float, float, float, float] | None = None,
+    face_bbox_b: tuple[float, float, float, float] | None = None,
+    score_gap_threshold: float = TIER2_TIEBREAKER_SCORE_GAP,
+    min_margin: float = 0.05,
+) -> Tier2TiebreakerResult:
+    """Break a close burst tie (strictly initial_score_gap < threshold) using full-res ROI focus."""
+    gap = float(initial_score_gap)
+    if gap >= score_gap_threshold:
+        return Tier2TiebreakerResult(
+            applied=False,
+            swapped=False,
+            winner_asset_id=asset_a_id,
+            runner_up_asset_id=asset_b_id,
+            initial_score_gap=gap,
+            focus_margin=0.0,
+            reason=f"skipped (score_gap {gap:.2f} >= {score_gap_threshold:.2f})",
+            metrics={},
+        )
+
+    gray_a = _to_grayscale(image_a)
+    gray_b = _to_grayscale(image_b)
+    metrics_a = measure_roi_focus(
+        gray_a, face_qa=face_qa_a, normalized_face_bbox=face_bbox_a
+    )
+    metrics_b = measure_roi_focus(
+        gray_b, face_qa=face_qa_b, normalized_face_bbox=face_bbox_b
+    )
+
+    # For non-face same-size bursts, re-evaluate both on the sharper frame's salient ROI for parity.
+    if (
+        metrics_a.roi_source == "salient_center"
+        and metrics_b.roi_source == "salient_center"
+        and metrics_a.image_size == metrics_b.image_size
+        and metrics_a.roi_boxes != metrics_b.roi_boxes
+    ):
+        shared_boxes = (
+            metrics_b.roi_boxes
+            if metrics_b.tenengrad > metrics_a.tenengrad
+            else metrics_a.roi_boxes
+        )
+        metrics_a = measure_roi_focus(
+            gray_a, roi_boxes_override=shared_boxes, roi_source_override="salient_center"
+        )
+        metrics_b = measure_roi_focus(
+            gray_b, roi_boxes_override=shared_boxes, roi_source_override="salient_center"
+        )
+
+    margin = round(metrics_b.focus_score - metrics_a.focus_score, 4)
+    swapped = margin > min_margin
+    if swapped:
+        winner_id, runner_up_id = asset_b_id, asset_a_id
+        reason = (
+            f"full-res ROI tiebreaker promoted {asset_b_id} "
+            f"(focus {metrics_b.focus_score:.2f} vs {metrics_a.focus_score:.2f}, "
+            f"PSF {metrics_b.psf_blur_width:.2f}px vs {metrics_a.psf_blur_width:.2f}px)"
+        )
+    else:
+        winner_id, runner_up_id = asset_a_id, asset_b_id
+        reason = (
+            f"full-res ROI tiebreaker confirmed {asset_a_id} "
+            f"(focus {metrics_a.focus_score:.2f} vs {metrics_b.focus_score:.2f}, "
+            f"PSF {metrics_a.psf_blur_width:.2f}px vs {metrics_b.psf_blur_width:.2f}px)"
+        )
+
+    return Tier2TiebreakerResult(
+        applied=True,
+        swapped=swapped,
+        winner_asset_id=winner_id,
+        runner_up_asset_id=runner_up_id,
+        initial_score_gap=gap,
+        focus_margin=margin,
+        reason=reason,
+        metrics={
+            asset_a_id: metrics_a.to_dict(),
+            asset_b_id: metrics_b.to_dict(),
+        },
+    )
+
+
+def _estimate_eye_similarity_transform(
+    src_left: tuple[float, float],
+    src_right: tuple[float, float],
+    dst_left: tuple[float, float],
+    dst_right: tuple[float, float],
+) -> np.ndarray | None:
+    """Compute a bounded 2D similarity matrix mapping donor eyes onto base frame eyes."""
+    sdx = src_right[0] - src_left[0]
+    sdy = src_right[1] - src_left[1]
+    ddx = dst_right[0] - dst_left[0]
+    ddy = dst_right[1] - dst_left[1]
+    src_dist = math.hypot(sdx, sdy)
+    dst_dist = math.hypot(ddx, ddy)
+    if src_dist < 4.0 or dst_dist < 4.0:
+        return None
+
+    scale = dst_dist / src_dist
+    if scale < 0.6 or scale > 1.6:
+        return None
+
+    angle = math.atan2(ddy, ddx) - math.atan2(sdy, sdx)
+    angle = (angle + math.pi) % (2.0 * math.pi) - math.pi
+    if abs(math.degrees(angle)) > 25.0:
+        return None
+
+    cos_a = scale * math.cos(angle)
+    sin_a = scale * math.sin(angle)
+    tx = dst_left[0] - (cos_a * src_left[0] - sin_a * src_left[1])
+    ty = dst_left[1] - (sin_a * src_left[0] + cos_a * src_left[1])
+    return np.array([[cos_a, -sin_a, tx], [sin_a, cos_a, ty]], dtype=np.float32)
+
+
+def _poisson_blend_patch_numpy(
+    src_patch: np.ndarray,
+    dst_patch: np.ndarray,
+    mask_patch: np.ndarray,
+    *,
+    iterations: int = 120,
+    omega: float = 1.65,
+) -> np.ndarray:
+    """Pure-NumPy red-black SOR discrete Poisson solver for local gradient-domain blending."""
+    src_f = src_patch.astype(np.float32)
+    dst_f = dst_patch.astype(np.float32)
+    mask_bool = mask_patch > 0
+    # Ensure a 1px Dirichlet boundary ring so interior indices [1:-1, 1:-1] stay strictly in-bounds.
+    mask_bool[0, :] = False
+    mask_bool[-1, :] = False
+    mask_bool[:, 0] = False
+    mask_bool[:, -1] = False
+    mask_inner = mask_bool[1:-1, 1:-1]
+    if not np.any(mask_inner):
+        return dst_patch.copy()
+
+    div_g = (
+        4.0 * src_f[1:-1, 1:-1]
+        - src_f[:-2, 1:-1]
+        - src_f[2:, 1:-1]
+        - src_f[1:-1, :-2]
+        - src_f[1:-1, 2:]
+    )
+
+    # Warm-start interior with donor shifted by mean boundary color offset for fast convergence.
+    u = dst_f.copy()
+    dilated = np.zeros_like(mask_bool)
+    dilated[1:-1, 1:-1] = (
+        mask_bool[:-2, 1:-1]
+        | mask_bool[2:, 1:-1]
+        | mask_bool[1:-1, :-2]
+        | mask_bool[1:-1, 2:]
+    )
+    boundary = dilated & (~mask_bool)
+    if np.any(boundary):
+        offset = (dst_f[boundary] - src_f[boundary]).mean(axis=0)
+    else:
+        offset = np.zeros(3, dtype=np.float32)
+    u[mask_bool] = np.clip(src_f[mask_bool] + offset, 0.0, 255.0)
+
+    ih, iw = mask_inner.shape
+    yy, xx = np.indices((ih, iw))
+    parity_masks = [
+        mask_inner & (((yy + xx) & 1) == 0),
+        mask_inner & (((yy + xx) & 1) == 1),
+    ]
+    u_inner = u[1:-1, 1:-1]
+    for _ in range(iterations):
+        for pmask in parity_masks:
+            if not np.any(pmask):
+                continue
+            target = 0.25 * (
+                u[:-2, 1:-1] + u[2:, 1:-1] + u[1:-1, :-2] + u[1:-1, 2:] + div_g
+            )
+            u_inner[pmask] = (1.0 - omega) * u_inner[pmask] + omega * target[pmask]
+
+    return np.clip(np.rint(u), 0, 255).astype(np.uint8)
+
+
+def _blend_local_eye_patch(
+    warped_donor_rgb: np.ndarray,
+    target_rgb: np.ndarray,
+    center_xy: tuple[float, float],
+    radii_xy: tuple[int, int],
+    *,
+    blend_mode: str = "auto",
+) -> tuple[np.ndarray, str] | None:
+    """Poisson-blend one eye ellipse from warped donor into target_rgb on a symmetric local crop."""
+    h, w = target_rgb.shape[:2]
+    cx = int(round(center_xy[0]))
+    cy = int(round(center_xy[1]))
+    rx = max(6, int(radii_xy[0]))
+    ry = max(5, int(radii_xy[1]))
+    pad = max(8, min(rx, ry) // 2)
+
+    half_w = min(rx + pad, cx, w - 1 - cx)
+    half_h = min(ry + pad, cy, h - 1 - cy)
+    if half_w < 8 or half_h < 6:
+        return None
+    eff_rx = min(rx, half_w - 3)
+    eff_ry = min(ry, half_h - 3)
+    if eff_rx < 4 or eff_ry < 3:
+        return None
+
+    x1, x2 = cx - half_w, cx + half_w + 1
+    y1, y2 = cy - half_h, cy + half_h + 1
+    src_patch = np.ascontiguousarray(warped_donor_rgb[y1:y2, x1:x2])
+    dst_patch = np.ascontiguousarray(target_rgb[y1:y2, x1:x2])
+    mask_patch = np.zeros(src_patch.shape[:2], dtype=np.uint8)
+    cv2.ellipse(mask_patch, (half_w, half_h), (eff_rx, eff_ry), 0, 0, 360, 255, -1)
+
+    mode = blend_mode.strip().lower()
+    if mode not in ("auto", "opencv", "numpy"):
+        raise ValueError(f"Unsupported blend_mode {blend_mode!r}. Must be 'auto', 'opencv', or 'numpy'.")
+
+    blended_patch: np.ndarray | None = None
+    used_method = "numpy_poisson"
+    if mode in ("auto", "opencv"):
+        try:
+            blended_patch = cv2.seamlessClone(
+                src_patch,
+                dst_patch,
+                mask_patch,
+                (half_w, half_h),
+                cv2.NORMAL_CLONE,
+            )
+            used_method = "cv2.seamlessClone"
+        except cv2.error:
+            if mode == "opencv":
+                raise
+            blended_patch = None
+
+    if blended_patch is None:
+        blended_patch = _poisson_blend_patch_numpy(src_patch, dst_patch, mask_patch)
+        used_method = "numpy_poisson"
+
+    out = target_rgb.copy()
+    out[y1:y2, x1:x2] = blended_patch
+    return out, used_method
+
+
+def _face_center_norm(face: FaceLandmarkQA, width: int, height: int) -> tuple[float, float]:
+    cx = (face.left_eye[0] + face.right_eye[0]) * 0.5 / max(1.0, float(width))
+    cy = (face.left_eye[1] + face.right_eye[1]) * 0.5 / max(1.0, float(height))
+    return cx, cy
+
+
+def composite_best_eyes(
+    base_asset_id: str,
+    base_image: np.ndarray | bytes,
+    base_face_qa: list[dict[str, Any]] | list[FaceLandmarkQA],
+    donors: list[tuple[str, np.ndarray | bytes, list[dict[str, Any]] | list[FaceLandmarkQA]]],
+    *,
+    enabled: bool = False,
+    blend_mode: str = "auto",
+    open_threshold: float = 0.55,
+    min_improvement: float = 0.15,
+    max_match_distance: float = 0.18,
+) -> EyesCompositeResult:
+    """Opt-in local Poisson-blended eye transplant from donor burst frame(s) into base frame."""
+    if not enabled:
+        return EyesCompositeResult(
+            applied=False,
+            base_asset_id=base_asset_id,
+            donor_asset_ids=[],
+            transplanted_faces=[],
+            method="none",
+            reason="disabled (opt-in)",
+        )
+
+    base_rgb = _decode_image_rgb(base_image)
+    h, w = base_rgb.shape[:2]
+    base_faces = denormalize_face_qa_records(base_face_qa, w, h)
+    if not base_faces:
+        return EyesCompositeResult(
+            applied=False,
+            base_asset_id=base_asset_id,
+            donor_asset_ids=[],
+            transplanted_faces=[],
+            method="none",
+            reason="no face landmarks available on base frame",
+        )
+
+    blinking_faces = [
+        f for f in base_faces if f.blink_detected or f.eyes_open_score < open_threshold
+    ]
+    if not blinking_faces:
+        return EyesCompositeResult(
+            applied=False,
+            base_asset_id=base_asset_id,
+            donor_asset_ids=[],
+            transplanted_faces=[],
+            method="none",
+            reason="base frame already has all eyes open",
+        )
+
+    decoded_donors: list[tuple[str, np.ndarray, list[FaceLandmarkQA]]] = []
+    for donor_id, donor_img, donor_qa in donors:
+        if donor_id == base_asset_id or not donor_qa:
+            continue
+        donor_rgb = _decode_image_rgb(donor_img)
+        dh, dw = donor_rgb.shape[:2]
+        donor_faces = denormalize_face_qa_records(donor_qa, dw, dh)
+        if donor_faces:
+            decoded_donors.append((donor_id, donor_rgb, donor_faces))
+
+    if not decoded_donors:
+        return EyesCompositeResult(
+            applied=False,
+            base_asset_id=base_asset_id,
+            donor_asset_ids=[],
+            transplanted_faces=[],
+            method="none",
+            reason="no usable donor frames with face landmarks",
+        )
+
+    result_rgb = base_rgb.copy()
+    used_donors: list[str] = []
+    transplanted: list[dict[str, Any]] = []
+    methods_used: set[str] = set()
+
+    for b_face in blinking_faces:
+        bx, by = _face_center_norm(b_face, w, h)
+        best_candidate: tuple[float, str, np.ndarray, FaceLandmarkQA] | None = None
+        for donor_id, donor_rgb, donor_faces in decoded_donors:
+            dh, dw = donor_rgb.shape[:2]
+            for d_face in donor_faces:
+                if d_face.blink_detected or d_face.eyes_open_score < open_threshold:
+                    continue
+                if d_face.eyes_open_score < b_face.eyes_open_score + min_improvement:
+                    continue
+                dx, dy = _face_center_norm(d_face, dw, dh)
+                dist = math.hypot(dx - bx, dy - by)
+                if dist > max_match_distance:
+                    continue
+                # Prefer highest donor eye-openness, breaking ties by closest landmark alignment.
+                rank_val = d_face.eyes_open_score - 0.25 * dist
+                if best_candidate is None or rank_val > best_candidate[0]:
+                    best_candidate = (rank_val, donor_id, donor_rgb, d_face)
+
+        if best_candidate is None:
+            continue
+        _, donor_id, donor_rgb, d_face = best_candidate
+        matrix = _estimate_eye_similarity_transform(
+            d_face.left_eye, d_face.right_eye, b_face.left_eye, b_face.right_eye
+        )
+        if matrix is None:
+            continue
+
+        warped_donor = cv2.warpAffine(
+            donor_rgb,
+            matrix,
+            (w, h),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REFLECT_101,
+        )
+        iod = math.hypot(
+            b_face.right_eye[0] - b_face.left_eye[0],
+            b_face.right_eye[1] - b_face.left_eye[1],
+        )
+        rx = max(8, int(round(iod * 0.28)))
+        ry = max(6, int(round(iod * 0.19)))
+
+        face_updated = result_rgb
+        blended_eyes = 0
+        eye_method = "none"
+        for eye_pt in (b_face.left_eye, b_face.right_eye):
+            res_eye = _blend_local_eye_patch(
+                warped_donor, face_updated, eye_pt, (rx, ry), blend_mode=blend_mode
+            )
+            if res_eye is not None:
+                face_updated, eye_method = res_eye
+                blended_eyes += 1
+
+        if blended_eyes == 2:
+            result_rgb = face_updated
+            methods_used.add(eye_method)
+            if donor_id not in used_donors:
+                used_donors.append(donor_id)
+            transplanted.append(
+                {
+                    "person_index": b_face.person_index,
+                    "donor_asset_id": donor_id,
+                    "base_eyes_open_score": round(b_face.eyes_open_score, 4),
+                    "donor_eyes_open_score": round(d_face.eyes_open_score, 4),
+                    "left_eye": [round(b_face.left_eye[0], 2), round(b_face.left_eye[1], 2)],
+                    "right_eye": [round(b_face.right_eye[0], 2), round(b_face.right_eye[1], 2)],
+                    "method": eye_method,
+                }
+            )
+
+    if not transplanted:
+        return EyesCompositeResult(
+            applied=False,
+            base_asset_id=base_asset_id,
+            donor_asset_ids=[],
+            transplanted_faces=[],
+            method="none",
+            reason="no matching open-eyed donor face satisfied alignment and openness criteria",
+        )
+
+    method_label = (
+        next(iter(methods_used))
+        if len(methods_used) == 1
+        else ",".join(sorted(methods_used))
+    )
+    return EyesCompositeResult(
+        applied=True,
+        base_asset_id=base_asset_id,
+        donor_asset_ids=used_donors,
+        transplanted_faces=transplanted,
+        method=method_label,
+        reason=(
+            f"transplanted open eyes for {len(transplanted)} face(s) "
+            f"from {len(used_donors)} donor frame(s) via {method_label}"
+        ),
+        image_rgb=result_rgb,
+    )
