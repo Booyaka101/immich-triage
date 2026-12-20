@@ -60,6 +60,7 @@ immich-triage = "immich_triage.cli:app"
 Homepage = "https://github.com/Booyaka101/immich-triage"
 Repository = "https://github.com/Booyaka101/immich-triage"
 Issues = "https://github.com/Booyaka101/immich-triage/issues"
+Sponsor = "https://github.com/sponsors/Booyaka101"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -183,6 +183,10 @@ docker run --rm -p 8765:8765 \
 - Immich's `POST /api/stacks` requires at least 2 asset IDs, promotes `assetIds[0]` to `primaryAssetId`, automatically merges existing stacks only when their `primaryAssetId` is included, and removes non-primary child assets from prior stacks if moved individually. To prevent child orphaning, `--on-existing-stack skip` leaves overlapping stacks untouched and `--on-existing-stack merge` resolves full stack membership via `GET /api/stacks/{id}` before calling `POST /api/stacks`, skipping if members cannot be verified.
 - Live Photo companion video IDs (`livePhotoVideoId`) are recorded for warnings and never passed to `DELETE /api/assets` (`trash_assets`) or stacked as standalone frames, so trashing or archiving a Live Photo still image in `immich-triage` leaves Immich's paired video component untouched unless managed inside Immich itself.
 
+## Support
+
+`immich-triage` is free and MIT-licensed. If it helps clean up your library, you can support maintenance on [GitHub Sponsors](https://github.com/sponsors/Booyaka101).
+
 ## First distribution step
 
 Publish `immich-triage` 1.2.1 to PyPI and share the `immich-triage scan --stack-bursts --dry-run` and Side-by-Side Full-Res Loupe workflow in [immich-app/immich Discussion #25050](https://github.com/immich-app/immich/discussions/25050), where users are already asking for a safe blurry/dark/screenshot cleanup tool.
