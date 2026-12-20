@@ -44,6 +44,8 @@ class MockImmichState:
     api_key: str = "test-immich-api-key"
     assets: list[dict[str, Any]] = field(default_factory=list)
     thumbnails: dict[str, bytes] = field(default_factory=dict)
+    fullsize_thumbnails: dict[str, bytes] = field(default_factory=dict)
+    fullsize_status_code: int | None = None
     duplicate_groups: list[dict[str, Any]] = field(default_factory=list)
     albums: list[dict[str, Any]] = field(default_factory=list)
     album_assets: dict[str, list[str]] = field(default_factory=dict)
@@ -221,7 +223,15 @@ def create_mock_immich_app(state: MockImmichState) -> FastAPI:
     ) -> Response:
         _auth(x_api_key)
         state.recorded_requests.append(("GET", f"/api/assets/{asset_id}/thumbnail?size={size}", None))
-        data = state.thumbnails.get(asset_id)
+        if size == "fullsize":
+            if state.fullsize_status_code is not None:
+                raise HTTPException(
+                    status_code=state.fullsize_status_code,
+                    detail="Fullsize thumbnail unavailable",
+                )
+            data = state.fullsize_thumbnails.get(asset_id, state.thumbnails.get(asset_id))
+        else:
+            data = state.thumbnails.get(asset_id)
         if data is None:
             raise HTTPException(status_code=404, detail="Thumbnail not found")
         return Response(content=data, media_type="image/jpeg")

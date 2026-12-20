@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from dataclasses import dataclass
@@ -75,6 +76,7 @@ class TriageSettings:
     ignore_albums: tuple[str, ...] = ()
     device: str = "auto"
     offline: bool = False
+    fullsize_cache_max_bytes: int = 128 * 1024 * 1024
 
     @property
     def db_path(self) -> Path:
@@ -83,6 +85,10 @@ class TriageSettings:
     @property
     def thumbs_dir(self) -> Path:
         return self.data_dir / "thumbs"
+
+    @property
+    def fullsize_cache_dir(self) -> Path:
+        return self.data_dir / "fullsize_cache"
 
     @property
     def models_dir(self) -> Path:
@@ -143,6 +149,7 @@ def resolve_settings(
     ignore_albums: list[str] | tuple[str, ...] | None = None,
     device: str | None = None,
     offline: bool | None = None,
+    fullsize_cache_max_bytes: int | None = None,
 ) -> TriageSettings:
     """Resolve settings from CLI overrides, env vars, data_dir/config.json, then defaults."""
     resolved_dir = Path(data_dir).expanduser() if data_dir else default_data_dir()
@@ -185,6 +192,15 @@ def resolve_settings(
             return bool(saved[key])
         return default
 
+    resolved_fullsize_cap = defaults.fullsize_cache_max_bytes
+    if fullsize_cache_max_bytes is not None:
+        resolved_fullsize_cap = max(0, int(fullsize_cache_max_bytes))
+    else:
+        env_mb = os.environ.get("IMMICH_TRIAGE_FULLSIZE_CACHE_MB")
+        if env_mb:
+            with contextlib.suppress(ValueError):
+                resolved_fullsize_cap = max(0, int(float(env_mb) * 1024 * 1024))
+
     return TriageSettings(
         immich_url=(immich_url or os.environ.get("IMMICH_URL") or "").strip(),
         api_key=(api_key or os.environ.get("IMMICH_API_KEY") or "").strip(),
@@ -226,4 +242,5 @@ def resolve_settings(
         ignore_albums=_pick_list(ignore_albums, "IMMICH_TRIAGE_IGNORE_ALBUMS", "ignore_albums"),
         device=device or os.environ.get("IMMICH_TRIAGE_DEVICE") or defaults.device,
         offline=_pick_bool(offline, "IMMICH_TRIAGE_OFFLINE", "offline", defaults.offline),
+        fullsize_cache_max_bytes=resolved_fullsize_cap,
     )

@@ -422,3 +422,148 @@ async def test_dismissed_burst_and_kept_junk_preserved_across_stack_scans(
         rep_arch = await run_scan(settings, archive_losers=True, client_override=client)
         assert rep_arch.archived_count == 0
         assert state.assets[1]["visibility"] == "timeline"
+
+
+@pytest.mark.asyncio
+async def test_v1_1_db_migration_adds_face_bbox_columns_idempotently(tmp_path: Path) -> None:
+    from immich_triage.client import ImmichAsset
+    from immich_triage.db import AssetScoreRecord, BurstGroupRecord, BurstMemberRecord
+
+    legacy_db_path = tmp_path / "v1_1_triage.db"
+    async with aiosqlite.connect(legacy_db_path) as raw_conn:
+        await raw_conn.executescript(
+            """
+            CREATE TABLE assets (
+                id TEXT PRIMARY KEY,
+                updated_at TEXT NOT NULL,
+                file_created_at TEXT NOT NULL,
+                original_file_name TEXT NOT NULL,
+                original_path TEXT NOT NULL,
+                width INTEGER,
+                height INTEGER,
+                file_size_bytes INTEGER,
+                exif_make TEXT,
+                exif_model TEXT,
+                is_favorite INTEGER NOT NULL DEFAULT 0,
+                visibility TEXT NOT NULL DEFAULT 'timeline',
+                duplicate_id TEXT,
+                checksum TEXT,
+                live_photo_video_id TEXT,
+                stack_id TEXT,
+                stack_primary_id TEXT,
+                stack_asset_count INTEGER,
+                raw_meta_json TEXT NOT NULL,
+                last_scanned_at TEXT NOT NULL
+            );
+            CREATE TABLE asset_scores (
+                asset_id TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+                scored_at TEXT NOT NULL,
+                model_key TEXT NOT NULL,
+                sharpness_subject REAL NOT NULL,
+                sharpness_global REAL NOT NULL,
+                face_count INTEGER NOT NULL,
+                eyes_open_score REAL NOT NULL,
+                blink_detected INTEGER NOT NULL,
+                ear_min REAL,
+                clip_quality_score REAL NOT NULL,
+                luma_mean REAL NOT NULL,
+                dark_clip_ratio REAL NOT NULL,
+                bright_clip_ratio REAL NOT NULL,
+                exposure_flag TEXT NOT NULL,
+                meme_score REAL NOT NULL,
+                screenshot_score REAL NOT NULL,
+                receipt_score REAL NOT NULL,
+                document_score REAL NOT NULL,
+                junk_score REAL NOT NULL,
+                junk_category TEXT,
+                junk_reasons_json TEXT NOT NULL,
+                composite_score REAL NOT NULL,
+                clip_embedding BLOB,
+                clip_probs_json TEXT NOT NULL DEFAULT '{}',
+                asset_updated_at TEXT NOT NULL DEFAULT ''
+            );
+            """
+        )
+        await raw_conn.commit()
+
+    # Open twice to confirm ALTER TABLE migration is idempotent
+    async with TriageDB(legacy_db_path) as db:
+        cur = await db.conn.execute("PRAGMA table_info(asset_scores)")
+        cols = {str(r["name"]) for r in await cur.fetchall()}
+        assert {"face_x", "face_y", "face_w", "face_h"}.issubset(cols)
+
+    async with TriageDB(legacy_db_path) as db:
+        a1 = ImmichAsset.from_api(make_immich_asset_dto("m-1", file_name="m1.jpg"))
+        a2 = ImmichAsset.from_api(make_immich_asset_dto("m-2", file_name="m2.jpg"))
+        await db.upsert_assets([a1, a2])
+        await db.upsert_scores(
+            [
+                AssetScoreRecord(
+                    asset_id="m-1",
+                    model_key="test:v1",
+                    sharpness_subject=140.0,
+                    sharpness_global=120.0,
+                    face_count=1,
+                    eyes_open_score=0.9,
+                    blink_detected=False,
+                    ear_min=0.31,
+                    clip_quality_score=0.85,
+                    luma_mean=128.0,
+                    dark_clip_ratio=0.0,
+                    bright_clip_ratio=0.0,
+                    exposure_flag="ok",
+                    meme_score=0.05,
+                    screenshot_score=0.02,
+                    receipt_score=0.01,
+                    document_score=0.01,
+                    junk_score=0.0,
+                    junk_category=None,
+                    junk_reasons=[],
+                    composite_score=85.0,
+                    face_x=0.25,
+                    face_y=0.2,
+                    face_w=0.3,
+                    face_h=0.4,
+                ),
+                AssetScoreRecord(
+                    asset_id="m-2",
+                    model_key="test:v1",
+                    sharpness_subject=90.0,
+                    sharpness_global=85.0,
+                    face_count=0,
+                    eyes_open_score=0.5,
+                    blink_detected=False,
+                    ear_min=None,
+                    clip_quality_score=0.7,
+                    luma_mean=125.0,
+                    dark_clip_ratio=0.0,
+                    bright_clip_ratio=0.0,
+                    exposure_flag="ok",
+                    meme_score=0.05,
+                    screenshot_score=0.02,
+                    receipt_score=0.01,
+                    document_score=0.01,
+                    junk_score=0.0,
+                    junk_category=None,
+                    junk_reasons=[],
+                    composite_score=60.0,
+                ),
+            ]
+        )
+        await db.replace_burst_groups(
+            [
+                BurstGroupRecord(
+                    group_id="dup:mig",
+                    source="immich_duplicate",
+                    winner_asset_id="m-1",
+                    members=[
+                        BurstMemberRecord("m-1", 1, 85.0, True, False, ["KEEP #1"]),
+                        BurstMemberRecord("m-2", 2, 60.0, False, False, ["Softer"]),
+                    ],
+                )
+            ]
+        )
+        bursts = await db.list_burst_groups()
+        members = {m["asset_id"]: m for m in bursts["items"][0]["members"]}
+        assert members["m-1"]["face_bbox"] == {"x": 0.25, "y": 0.2, "w": 0.3, "h": 0.4}
+        assert members["m-2"]["face_bbox"] is None

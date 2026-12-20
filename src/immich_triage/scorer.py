@@ -108,6 +108,43 @@ class FaceAnalysisResult:
     backend: str
 
 
+def normalize_primary_face_bbox(
+    face_boxes: list[tuple[int, int, int, int]],
+    width: int,
+    height: int,
+) -> tuple[float, float, float, float] | None:
+    """Normalize the largest `(x1, y1, x2, y2)` pixel face box to `(x, y, w, h)` in `[0.0, 1.0]`."""
+    if not face_boxes or width <= 0 or height <= 0:
+        return None
+    fw_img = float(width)
+    fh_img = float(height)
+    best_box: tuple[float, float, float, float] | None = None
+    best_area = 0.0
+    for x1, y1, x2, y2 in face_boxes:
+        cx1 = max(0.0, min(fw_img, float(x1)))
+        cy1 = max(0.0, min(fh_img, float(y1)))
+        cx2 = max(0.0, min(fw_img, float(x2)))
+        cy2 = max(0.0, min(fh_img, float(y2)))
+        bw = cx2 - cx1
+        bh = cy2 - cy1
+        if bw <= 0.0 or bh <= 0.0:
+            continue
+        area = bw * bh
+        if area > best_area:
+            best_area = area
+            best_box = (cx1, cy1, bw, bh)
+    if best_box is None:
+        return None
+    cx1, cy1, bw, bh = best_box
+    nx = round(max(0.0, min(1.0, cx1 / fw_img)), 6)
+    ny = round(max(0.0, min(1.0, cy1 / fh_img)), 6)
+    nw = round(max(0.0, min(1.0 - nx, bw / fw_img)), 6)
+    nh = round(max(0.0, min(1.0 - ny, bh / fh_img)), 6)
+    if nw <= 0.0 or nh <= 0.0:
+        return None
+    return (nx, ny, nw, nh)
+
+
 def _ensure_model_file(
     model_path: Path, url: str, *, min_bytes: int, allow_download: bool = True
 ) -> Path | None:
@@ -899,6 +936,15 @@ class PhotoScorer:
                 ignored_album=asset.id in ignored,
             )
 
+            primary_face = (
+                normalize_primary_face_bbox(face_res.face_boxes, w, h)
+                if face_res.face_count > 0
+                else None
+            )
+            face_x, face_y, face_w, face_h = (
+                primary_face if primary_face is not None else (None, None, None, None)
+            )
+
             records.append(
                 AssetScoreRecord(
                     asset_id=asset.id,
@@ -924,6 +970,10 @@ class PhotoScorer:
                     composite_score=round(composite, 4),
                     clip_embedding=embeddings[idx],
                     clip_probs={k: round(float(v), 5) for k, v in probs.items()},
+                    face_x=face_x,
+                    face_y=face_y,
+                    face_w=face_w,
+                    face_h=face_h,
                 )
             )
 

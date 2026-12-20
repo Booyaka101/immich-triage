@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import os
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -13,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from immich_triage import __version__
 from immich_triage.client import (
+    VALID_THUMBNAIL_SIZES,
     ImmichApiError,
     ImmichAuthError,
     ImmichClient,
@@ -73,10 +77,17 @@ async def _translate_immich_errors():
 
 
 def _safe_thumb_file(thumbs_dir: Path, asset_id: str) -> Path:
-    safe_name = "".join(ch for ch in asset_id if ch.isalnum() or ch in ("-", "_"))
-    if not safe_name:
+    if (
+        not asset_id
+        or asset_id in (".", "..")
+        or any(not (ch.isalnum() or ch in ("-", "_")) for ch in asset_id)
+    ):
         raise HTTPException(status_code=400, detail="Invalid asset id.")
-    return thumbs_dir / f"{safe_name}.jpg"
+    base_dir = thumbs_dir.resolve()
+    candidate = (thumbs_dir / f"{asset_id}.jpg").resolve()
+    if candidate.parent != base_dir:
+        raise HTTPException(status_code=400, detail="Invalid asset id.")
+    return candidate
 
 
 def _sniff_image_media_type(data: bytes) -> str:
@@ -85,6 +96,91 @@ def _sniff_image_media_type(data: bytes) -> str:
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
         return "image/png"
     return "image/jpeg"
+
+
+def _image_response(data: bytes, *, fallback: str | None = None) -> Response:
+    headers = {"Cache-Control": "public, max-age=86400"}
+    if fallback:
+        headers["X-Immich-Triage-Fallback"] = fallback
+    return Response(
+        content=data,
+        media_type=_sniff_image_media_type(data),
+        headers=headers,
+    )
+
+
+def _touch_cache_file(path: Path) -> None:
+    with contextlib.suppress(OSError):
+        os.utime(path, None)
+
+
+def _evict_lru_cache(cache_dir: Path, max_bytes: int, *, preserve: Path | None = None) -> None:
+    if max_bytes <= 0 or not cache_dir.exists():
+        return
+    entries: list[tuple[int, int, Path]] = []
+    total_bytes = 0
+    for entry in cache_dir.iterdir():
+        if not entry.is_file() or entry.suffix == ".tmp":
+            continue
+        try:
+            st = entry.stat()
+        except OSError:
+            continue
+        total_bytes += st.st_size
+        entries.append((st.st_mtime_ns, st.st_size, entry))
+    if total_bytes <= max_bytes:
+        return
+    entries.sort(key=lambda item: (item[0], item[2].name))
+    preserve_resolved = preserve.resolve() if preserve is not None else None
+    for _mtime_ns, size, path in entries:
+        if total_bytes <= max_bytes:
+            break
+        if preserve_resolved is not None and path.resolve() == preserve_resolved:
+            continue
+        with contextlib.suppress(OSError):
+            path.unlink()
+            total_bytes -= size
+
+
+def _write_lru_cache_file(
+    cache_dir: Path, target_path: Path, data: bytes, max_bytes: int
+) -> None:
+    if max_bytes <= 0 or len(data) > max_bytes:
+        return
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = cache_dir / f".{target_path.stem}.{uuid.uuid4().hex}.tmp"
+    try:
+        tmp_path.write_bytes(data)
+        tmp_path.replace(target_path)
+    finally:
+        if tmp_path.exists():
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+    _evict_lru_cache(cache_dir, max_bytes, preserve=target_path)
+
+
+async def _serve_preview_image(
+    asset_id: str,
+    settings: TriageSettings,
+    client: ImmichClient | None,
+    *,
+    fallback_header: str | None = None,
+) -> Response:
+    thumb_path = _safe_thumb_file(settings.thumbs_dir, asset_id)
+    if thumb_path.exists():
+        return _image_response(thumb_path.read_bytes(), fallback=fallback_header)
+    if client is None:
+        raise HTTPException(status_code=404, detail="Thumbnail not cached offline.")
+    try:
+        data = await client.fetch_thumbnail(asset_id, size="preview")
+    except ImmichApiError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except (ImmichConnectionError, ImmichAuthError, ImmichRateLimitError) as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    settings.thumbs_dir.mkdir(parents=True, exist_ok=True)
+    thumb_path.write_bytes(data)
+    return _image_response(data, fallback=fallback_header)
 
 
 def create_app(
@@ -109,6 +205,7 @@ def create_app(
         app.state.settings = settings
         app.state.dry_run = dry_run
         app.state.scan_lock = asyncio.Lock()
+        app.state.fullsize_cache_lock = asyncio.Lock()
         try:
             yield
         finally:
@@ -293,30 +390,81 @@ def create_app(
 
     @app.get("/api/thumb/{asset_id}")
     async def get_thumbnail(asset_id: str) -> Response:
-        thumb_path = _safe_thumb_file(settings.thumbs_dir, asset_id)
-        if thumb_path.exists():
-            data = thumb_path.read_bytes()
-            return Response(
-                content=data,
-                media_type=_sniff_image_media_type(data),
-                headers={"Cache-Control": "public, max-age=86400"},
+        return await _serve_preview_image(asset_id, settings, app.state.client)
+
+    @app.get("/api/image/{asset_id}")
+    async def get_image(
+        asset_id: str,
+        size: str = Query(default="fullsize"),
+    ) -> Response:
+        normalized_size = size.strip().lower()
+        if normalized_size not in VALID_THUMBNAIL_SIZES:
+            allowed = ", ".join(sorted(VALID_THUMBNAIL_SIZES))
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid image size {size!r}. Must be one of: {allowed}.",
             )
+
         client: ImmichClient | None = app.state.client
+        if normalized_size == "preview":
+            return await _serve_preview_image(asset_id, settings, client)
+
+        if normalized_size == "thumbnail":
+            preview_path = _safe_thumb_file(settings.thumbs_dir, asset_id)
+            if client is None:
+                if preview_path.exists():
+                    return _image_response(preview_path.read_bytes(), fallback="preview")
+                raise HTTPException(status_code=404, detail="Image not cached offline.")
+            try:
+                data = await client.fetch_thumbnail(asset_id, size="thumbnail")
+                return _image_response(data)
+            except ImmichApiError as exc:
+                if exc.status_code in (400, 404) and preview_path.exists():
+                    return _image_response(preview_path.read_bytes(), fallback="preview")
+                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+            except (ImmichConnectionError, ImmichAuthError, ImmichRateLimitError) as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        # size == "fullsize": on-demand proxy backed by bounded on-disk LRU cache
+        fullsize_path = _safe_thumb_file(settings.fullsize_cache_dir, asset_id)
+        preview_path = _safe_thumb_file(settings.thumbs_dir, asset_id)
+
+        cache_lock: asyncio.Lock = app.state.fullsize_cache_lock
+        async with cache_lock:
+            if fullsize_path.exists():
+                _touch_cache_file(fullsize_path)
+                return _image_response(fullsize_path.read_bytes())
+
         if client is None:
-            raise HTTPException(status_code=404, detail="Thumbnail not cached offline.")
+            if preview_path.exists():
+                return _image_response(preview_path.read_bytes(), fallback="preview")
+            raise HTTPException(status_code=404, detail="Image not cached offline.")
+
         try:
-            data = await client.fetch_thumbnail(asset_id, size="preview")
+            data = await client.fetch_thumbnail(asset_id, size="fullsize")
         except ImmichApiError as exc:
+            if exc.status_code in (400, 404):
+                if preview_path.exists():
+                    return _image_response(preview_path.read_bytes(), fallback="preview")
+                if exc.status_code == 400:
+                    return await _serve_preview_image(
+                        asset_id, settings, client, fallback_header="preview"
+                    )
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
-        except (ImmichConnectionError, ImmichAuthError, ImmichRateLimitError) as exc:
+        except ImmichConnectionError as exc:
+            if preview_path.exists():
+                return _image_response(preview_path.read_bytes(), fallback="preview")
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        except (ImmichAuthError, ImmichRateLimitError) as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-        settings.thumbs_dir.mkdir(parents=True, exist_ok=True)
-        thumb_path.write_bytes(data)
-        return Response(
-            content=data,
-            media_type=_sniff_image_media_type(data),
-            headers={"Cache-Control": "public, max-age=86400"},
-        )
+        async with cache_lock:
+            _write_lru_cache_file(
+                settings.fullsize_cache_dir,
+                fullsize_path,
+                data,
+                settings.fullsize_cache_max_bytes,
+            )
+        return _image_response(data)
 
     return app

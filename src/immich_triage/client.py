@@ -8,6 +8,8 @@ from typing import Any
 
 import httpx
 
+VALID_THUMBNAIL_SIZES = frozenset({"thumbnail", "preview", "fullsize"})
+
 
 class ImmichError(Exception):
     """Base error for Immich API and transport failures."""
@@ -523,10 +525,16 @@ class ImmichClient:
         return groups
 
     async def fetch_thumbnail(self, asset_id: str, size: str = "preview") -> bytes:
+        normalized_size = size.strip().lower()
+        if normalized_size not in VALID_THUMBNAIL_SIZES:
+            allowed = ", ".join(sorted(VALID_THUMBNAIL_SIZES))
+            raise ValueError(
+                f"Unsupported thumbnail size {size!r}. Must be one of: {allowed}."
+            )
         resp = await self._request(
             "GET",
             f"/assets/{asset_id}/thumbnail",
-            params={"size": size},
+            params={"size": normalized_size},
             headers={"Accept": "image/jpeg,image/webp,image/*"},
         )
         if not resp.content:

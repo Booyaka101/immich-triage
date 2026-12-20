@@ -504,6 +504,390 @@
       margin-top: 1.25rem;
     }
 
+    /* Darkroom Side-by-Side Synced Compare Loupe */
+    #loupe-dialog:modal {
+      max-inline-size: none;
+      max-block-size: none;
+      inline-size: min(98vw, 1920px);
+      block-size: 96dvh;
+      padding: 0;
+      margin: auto;
+      border-radius: 12px;
+      border: 1px solid #2b3445;
+      background: #0b0e13;
+      color: #eef2f7;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      box-shadow: 0 24px 64px rgb(0 0 0 / 0.75);
+    }
+
+    #loupe-dialog:not([open]) {
+      display: none;
+    }
+
+    #loupe-dialog::backdrop {
+      background: rgb(4 6 10 / 0.86);
+    }
+
+    #loupe-dialog button {
+      background: #1a212e;
+      color: #eef2f7;
+      border-color: #2f3a4d;
+      min-block-size: 32px;
+      padding: 0.3rem 0.65rem;
+      font-size: 0.83rem;
+    }
+
+    #loupe-dialog button:hover:not(:disabled) {
+      background: #253043;
+      border-color: #60a5fa;
+    }
+
+    #loupe-dialog button[aria-pressed="true"],
+    #loupe-dialog button.is-active {
+      background: #2563eb;
+      color: #ffffff;
+      border-color: #60a5fa;
+    }
+
+    #loupe-dialog button.keep-btn {
+      border-color: #34d399;
+      color: #34d399;
+    }
+
+    #loupe-dialog button.keep-btn[aria-pressed="true"] {
+      background: #065f46;
+      color: #ecfdf5;
+      border-color: #34d399;
+    }
+
+    #loupe-dialog button.primary {
+      background: #2563eb;
+      color: #ffffff;
+      border-color: #3b82f6;
+    }
+
+    #loupe-dialog button.danger-btn {
+      border-color: #f87171;
+      color: #f87171;
+    }
+
+    #loupe-dialog .badge {
+      background: #18202c;
+      border-color: #2f3a4d;
+      color: #dbe4f0;
+    }
+
+    #loupe-dialog .badge.keep {
+      border-color: #34d399;
+      color: #34d399;
+      background: rgb(6 95 70 / 0.35);
+    }
+
+    #loupe-dialog .badge.warn {
+      border-color: #fbbf24;
+      color: #fbbf24;
+      background: rgb(146 64 14 / 0.35);
+    }
+
+    #loupe-dialog .badge.danger {
+      border-color: #f87171;
+      color: #fca5a5;
+      background: rgb(153 27 27 / 0.4);
+    }
+
+    #loupe-dialog .badge.fullsize {
+      border-color: #38bdf8;
+      color: #7dd3fc;
+      background: rgb(12 74 110 / 0.45);
+    }
+
+    .loupe-header {
+      background: #121721;
+      border-bottom: 1px solid #252e3f;
+      padding: 0.55rem 0.9rem;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem 0.9rem;
+      flex-shrink: 0;
+    }
+
+    .loupe-header-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.4rem;
+    }
+
+    .loupe-header h1 {
+      font-size: 0.98rem;
+      margin: 0;
+      letter-spacing: -0.01em;
+      color: #f8fafc;
+    }
+
+    .loupe-stage {
+      flex: 1;
+      min-block-size: 0;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: 2px;
+      background: #040609;
+      overflow: hidden;
+    }
+
+    .loupe-pane {
+      position: relative;
+      background: #07090d;
+      display: flex;
+      flex-direction: column;
+      min-block-size: 0;
+      overflow: hidden;
+    }
+
+    .loupe-pane-hud {
+      position: absolute;
+      inset-block-start: 0.55rem;
+      inset-inline: 0.65rem;
+      z-index: 4;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      pointer-events: none;
+    }
+
+    .loupe-pane-hud-group {
+      display: flex;
+      align-items: center;
+      gap: 0.35rem;
+      min-inline-size: 0;
+      background: rgb(11 14 20 / 0.82);
+      border: 1px solid rgb(56 70 94 / 0.75);
+      border-radius: 8px;
+      padding: 0.25rem 0.5rem;
+      backdrop-filter: blur(4px);
+    }
+
+    .loupe-pane-filename {
+      font-size: 0.8rem;
+      font-weight: 600;
+      color: #f1f5f9;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-inline-size: 26ch;
+    }
+
+    .loupe-viewport {
+      position: relative;
+      flex: 1;
+      min-block-size: 0;
+      overflow: hidden;
+      cursor: grab;
+      touch-action: none;
+      user-select: none;
+      background: radial-gradient(circle at center, #111620 0%, #06080c 100%);
+    }
+
+    .loupe-viewport.is-dragging {
+      cursor: grabbing;
+    }
+
+    .loupe-img {
+      position: absolute;
+      inset-block-start: 0;
+      inset-inline-start: 0;
+      max-inline-size: none;
+      max-block-size: none;
+      transform-origin: 0 0;
+      will-change: transform;
+      pointer-events: none;
+      display: block;
+    }
+
+    .loupe-pane-status {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #94a3b8;
+      font-size: 0.88rem;
+      pointer-events: none;
+      z-index: 2;
+    }
+
+    .loupe-step-btn {
+      position: absolute;
+      inset-block-start: 50%;
+      transform: translateY(-50%);
+      z-index: 5;
+      min-inline-size: 36px;
+      min-block-size: 52px;
+      border-radius: 10px;
+      font-size: 1.25rem;
+      font-weight: 700;
+      background: rgb(15 20 30 / 0.78) !important;
+    }
+
+    .loupe-step-btn.prev {
+      inset-inline-start: 0.65rem;
+    }
+
+    .loupe-step-btn.next {
+      inset-inline-end: 0.65rem;
+    }
+
+    .loupe-delta-bar {
+      background: #10151f;
+      border-top: 1px solid #252e3f;
+      padding: 0.5rem 0.9rem;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+      gap: 0.45rem 0.8rem;
+      font-size: 0.8rem;
+      flex-shrink: 0;
+    }
+
+    .loupe-metric-cell {
+      background: #161d2b;
+      border: 1px solid #263145;
+      border-radius: 8px;
+      padding: 0.35rem 0.6rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.15rem;
+    }
+
+    .loupe-metric-label {
+      font-size: 0.7rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: #94a3b8;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.4rem;
+    }
+
+    .loupe-metric-values {
+      color: #e2e8f0;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .delta-pos {
+      color: #34d399;
+      font-weight: 700;
+    }
+
+    .delta-neg {
+      color: #f87171;
+      font-weight: 700;
+    }
+
+    .delta-neutral {
+      color: #94a3b8;
+      font-weight: 600;
+    }
+
+    .loupe-filmstrip-bar {
+      background: #0d1118;
+      border-top: 1px solid #252e3f;
+      padding: 0.45rem 0.9rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      flex-shrink: 0;
+    }
+
+    .loupe-filmstrip {
+      display: flex;
+      align-items: center;
+      gap: 0.45rem;
+      overflow-x: auto;
+      padding-block: 0.1rem;
+      min-inline-size: 0;
+    }
+
+    .filmstrip-item {
+      flex: 0 0 auto;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 0.2rem;
+      padding: 0.2rem !important;
+      border-radius: 8px;
+      border: 2px solid #2a3447 !important;
+      background: #141a25 !important;
+      min-inline-size: 76px;
+    }
+
+    .filmstrip-item.is-pinned {
+      border-color: #34d399 !important;
+    }
+
+    .filmstrip-item.is-active {
+      border-color: #60a5fa !important;
+      box-shadow: 0 0 0 1px #60a5fa;
+      background: #1c2940 !important;
+    }
+
+    .filmstrip-item img {
+      inline-size: 68px;
+      block-size: 46px;
+      object-fit: cover;
+      border-radius: 4px;
+      display: block;
+      background: #05070a;
+    }
+
+    .filmstrip-item-label {
+      font-size: 0.7rem;
+      font-weight: 600;
+      color: #cbd5e1;
+      line-height: 1.1;
+    }
+
+    .loupe-hotkeys {
+      font-size: 0.74rem;
+      color: #94a3b8;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.35rem 0.65rem;
+      justify-content: flex-end;
+      flex-shrink: 0;
+    }
+
+    #loupe-dialog kbd {
+      background: #1a2232;
+      border-color: #334155;
+      color: #e2e8f0;
+      font-size: 0.72rem;
+    }
+
+    .loupe-toast {
+      position: absolute;
+      inset-block-end: 4.5rem;
+      inset-inline-end: 1rem;
+      z-index: 10;
+      background: #131a26;
+      color: #f8fafc;
+      border: 1px solid #60a5fa;
+      border-radius: 8px;
+      padding: 0.5rem 0.85rem;
+      font-size: 0.84rem;
+      box-shadow: 0 8px 24px rgb(0 0 0 / 0.55);
+      pointer-events: none;
+    }
+
     [hidden] {
       display: none !important;
     }
@@ -542,6 +926,7 @@
           <span id="group-source-badge" class="badge" hidden></span>
         </div>
         <div class="toolbar-group">
+          <button type="button" id="btn-burst-compare" class="primary">Compare (C)</button>
           <button type="button" id="btn-select-losers">Select Losers [S]</button>
           <button type="button" id="btn-burst-keep-all" class="keep-btn">Keep All [X]</button>
           <button type="button" id="btn-burst-stack" class="keep-btn">Stack group (KEEP #1 on top)</button>
@@ -599,6 +984,7 @@
 
   <footer class="shortcut-footer" aria-label="Keyboard shortcuts">
     <span><kbd>J</kbd>/<kbd>K</kbd> Next/Prev</span>
+    <span><kbd>C</kbd> Compare Loupe</span>
     <span><kbd>1</kbd>-<kbd>9</kbd> Set Winner</span>
     <span><kbd>S</kbd> Select Losers</span>
     <span><kbd>X</kbd> Keep All Burst / Toggle Junk</span>
@@ -609,6 +995,83 @@
   </footer>
 
   <div id="toast-announcer" class="toast-bar" role="status" aria-live="polite" hidden></div>
+
+  <dialog id="loupe-dialog" aria-labelledby="loupe-title">
+    <header class="loupe-header">
+      <div class="loupe-header-group">
+        <h1 id="loupe-title">Synced Compare Loupe</h1>
+        <span id="loupe-group-meta" class="badge"></span>
+      </div>
+      <div class="loupe-header-group" role="group" aria-label="Zoom and face-snap controls">
+        <button type="button" id="loupe-zoom-fit" data-zoom="fit">Fit (0)</button>
+        <button type="button" id="loupe-zoom-100" data-zoom="1">100%</button>
+        <button type="button" id="loupe-zoom-200" data-zoom="2">200%</button>
+        <button type="button" id="loupe-zoom-400" data-zoom="4">400%</button>
+        <span id="loupe-zoom-readout" class="badge">FIT</span>
+        <button type="button" id="loupe-face-snap" class="keep-btn" aria-pressed="false">Face-Snap (F)</button>
+      </div>
+      <div class="loupe-header-group" role="group" aria-label="Loupe actions">
+        <button type="button" id="loupe-promote" class="keep-btn">Promote Right [1]</button>
+        <button type="button" id="loupe-archive" class="primary">Archive [A]</button>
+        <button type="button" id="loupe-trash" class="danger-btn">Trash [D]</button>
+        <button type="button" id="loupe-close">Close [Esc]</button>
+      </div>
+    </header>
+
+    <div id="loupe-stage" class="loupe-stage">
+      <section id="loupe-pane-left" class="loupe-pane" aria-label="Pinned KEEP #1 frame">
+        <div class="loupe-pane-hud">
+          <div class="loupe-pane-hud-group">
+            <span id="loupe-left-rank" class="badge keep">KEEP #1</span>
+            <span id="loupe-left-name" class="loupe-pane-filename"></span>
+          </div>
+          <div class="loupe-pane-hud-group">
+            <span id="loupe-left-blink" class="badge danger" hidden>BLINK</span>
+            <span id="loupe-left-source" class="badge">LOADING</span>
+          </div>
+        </div>
+        <div id="loupe-viewport-left" class="loupe-viewport" data-pane="left">
+          <img id="loupe-img-left" class="loupe-img" draggable="false" alt="Pinned KEEP #1 full resolution">
+          <div id="loupe-status-left" class="loupe-pane-status" hidden>Loading full-res image...</div>
+        </div>
+      </section>
+
+      <section id="loupe-pane-right" class="loupe-pane" aria-label="Compared candidate frame">
+        <div class="loupe-pane-hud">
+          <div class="loupe-pane-hud-group">
+            <span id="loupe-right-rank" class="badge">CANDIDATE #2</span>
+            <span id="loupe-right-name" class="loupe-pane-filename"></span>
+          </div>
+          <div class="loupe-pane-hud-group">
+            <span id="loupe-right-blink" class="badge danger" hidden>BLINK</span>
+            <span id="loupe-right-source" class="badge">LOADING</span>
+          </div>
+        </div>
+        <button type="button" id="loupe-step-prev" class="loupe-step-btn prev" aria-label="Previous candidate">&#8249;</button>
+        <button type="button" id="loupe-step-next" class="loupe-step-btn next" aria-label="Next candidate">&#8250;</button>
+        <div id="loupe-viewport-right" class="loupe-viewport" data-pane="right">
+          <img id="loupe-img-right" class="loupe-img" draggable="false" alt="Compared candidate full resolution">
+          <div id="loupe-status-right" class="loupe-pane-status" hidden>Loading full-res image...</div>
+        </div>
+      </section>
+    </div>
+
+    <div id="loupe-delta-bar" class="loupe-delta-bar" aria-label="Metric comparison delta bar"></div>
+
+    <div class="loupe-filmstrip-bar">
+      <div id="loupe-filmstrip" class="loupe-filmstrip" role="list" aria-label="Burst filmstrip"></div>
+      <div class="loupe-hotkeys">
+        <span><kbd>&larr;</kbd>/<kbd>&rarr;</kbd> Step</span>
+        <span><kbd>F</kbd> Face-Snap</span>
+        <span><kbd>0</kbd> Fit</span>
+        <span><kbd>1</kbd> Promote</span>
+        <span><kbd>A</kbd> Archive</span>
+        <span><kbd>D</kbd> Trash</span>
+        <span><kbd>Esc</kbd>/<kbd>C</kbd> Close</span>
+      </div>
+    </div>
+    <div id="loupe-toast" class="loupe-toast" role="status" aria-live="polite" hidden></div>
+  </dialog>
 
   <dialog id="trash-dialog" aria-labelledby="trash-dialog-title">
     <h1 id="trash-dialog-title">Move selected photos to Immich Trash?</h1>
@@ -639,6 +1102,37 @@
       stats: null,
     };
 
+    const loupe = {
+      open: false,
+      groupId: null,
+      candidateIdx: 0,
+      zoomMode: "fit", // "fit" | "face" | "fixed"
+      fixedScale: 1.0,
+      faceZoomFactor: 1.0,
+      faceSnap: false,
+      faceSnapUserOverride: null, // null | true | false
+      panX: 0,
+      panY: 0,
+      savedScrollX: 0,
+      savedScrollY: 0,
+      dragActive: false,
+      dragPointerId: null,
+      dragStartX: 0,
+      dragStartY: 0,
+      dragOriginPanX: 0,
+      dragOriginPanY: 0,
+      reqSeq: { left: 0, right: 0 },
+      paneMeta: {
+        left: { assetId: null, member: null, nw: 0, nh: 0, quality: "LOADING" },
+        right: { assetId: null, member: null, nw: 0, nh: 0, quality: "LOADING" },
+      },
+      imageCache: new Map(), // assetId -> { url, quality, nw, nh }
+    };
+
+    const LOUPE_CACHE_LIMIT = 24;
+    const LOUPE_MIN_SCALE = 0.05;
+    const LOUPE_MAX_SCALE = 8.0;
+
     const el = (id) => document.getElementById(id);
     let toastTimer = null;
 
@@ -646,9 +1140,15 @@
       const box = el("toast-announcer");
       box.textContent = message;
       box.hidden = false;
+      const loupeBox = el("loupe-toast");
+      if (loupeBox && loupe.open) {
+        loupeBox.textContent = message;
+        loupeBox.hidden = false;
+      }
       clearTimeout(toastTimer);
       toastTimer = setTimeout(() => {
         box.hidden = true;
+        if (loupeBox) loupeBox.hidden = true;
       }, 4200);
     }
 
@@ -854,11 +1354,13 @@
       grid.replaceChildren();
 
       const stackBtn = el("btn-burst-stack");
+      const compareBtn = el("btn-burst-compare");
       if (!state.bursts.length) {
         el("group-indicator").textContent = "0 / 0";
         el("group-source-badge").hidden = true;
         el("btn-prev-group").disabled = true;
         el("btn-next-group").disabled = true;
+        compareBtn.disabled = true;
         el("btn-select-losers").disabled = true;
         el("btn-burst-keep-all").disabled = true;
         stackBtn.disabled = true;
@@ -875,6 +1377,7 @@
       el("btn-select-losers").disabled = false;
       el("btn-burst-keep-all").disabled = false;
       const members = grp.members || [];
+      compareBtn.disabled = members.length < 2;
       const stackIdsInGroup = new Set(members.map((m) => m.stack_id).filter(Boolean));
       const alreadyWinnerStacked = (
         members.length >= 2 &&
@@ -976,6 +1479,15 @@
         winBtn.disabled = member.is_winner;
         winBtn.addEventListener("click", () => setBurstWinner(grp.group_id, member.asset_id));
         actions.appendChild(winBtn);
+
+        const cardCompareBtn = document.createElement("button");
+        cardCompareBtn.type = "button";
+        cardCompareBtn.textContent = "Compare (C)";
+        cardCompareBtn.disabled = members.length < 2;
+        cardCompareBtn.addEventListener("click", () => {
+          openLoupe(member.is_winner ? null : member.asset_id);
+        });
+        actions.appendChild(cardCompareBtn);
 
         const label = document.createElement("label");
         label.className = "select-label";
@@ -1125,6 +1637,656 @@
       }
     }
 
+    // --- Side-by-Side Synced Full-Res Loupe ---
+    const loupeDialog = el("loupe-dialog");
+
+    function hasFaceBbox(member) {
+      return Boolean(
+        member &&
+        member.face_bbox &&
+        Number(member.face_bbox.w) > 0 &&
+        Number(member.face_bbox.h) > 0
+      );
+    }
+
+    function getActiveLoupeGroup() {
+      if (loupe.groupId) {
+        const found = state.bursts.find((g) => g.group_id === loupe.groupId);
+        if (found) return found;
+      }
+      return state.bursts[state.groupIdx] || null;
+    }
+
+    function getLoupePair(grp) {
+      if (!grp || !grp.members || grp.members.length < 2) {
+        return { winner: null, candidates: [], right: null };
+      }
+      const winner =
+        grp.members.find((m) => m.asset_id === grp.winner_asset_id) ||
+        grp.members.find((m) => m.is_winner) ||
+        grp.members[0];
+      const candidates = grp.members.filter((m) => m.asset_id !== winner.asset_id);
+      if (!candidates.length) {
+        return { winner, candidates: [], right: null };
+      }
+      const safeIdx = ((loupe.candidateIdx % candidates.length) + candidates.length) % candidates.length;
+      loupe.candidateIdx = safeIdx;
+      return { winner, candidates, right: candidates[safeIdx] };
+    }
+
+    function computePaneTransform(paneKey) {
+      const viewport = el(paneKey === "left" ? "loupe-viewport-left" : "loupe-viewport-right");
+      const meta = loupe.paneMeta[paneKey];
+      const vw = viewport.clientWidth || 1;
+      const vh = viewport.clientHeight || 1;
+      const nw = meta.nw || 0;
+      const nh = meta.nh || 0;
+      if (!nw || !nh) return null;
+
+      const fitScale = Math.min(vw / nw, vh / nh);
+      const bbox = hasFaceBbox(meta.member) ? meta.member.face_bbox : null;
+      const useFaceAnchor = Boolean(loupe.faceSnap && bbox);
+
+      let anchorX = nw * 0.5;
+      let anchorY = nh * 0.5;
+      if (useFaceAnchor) {
+        anchorX = (Number(bbox.x) + Number(bbox.w) * 0.5) * nw;
+        anchorY = (Number(bbox.y) + Number(bbox.h) * 0.5) * nh;
+      }
+
+      let scale = fitScale;
+      if (loupe.zoomMode === "face") {
+        if (useFaceAnchor) {
+          const facePxH = Math.max(1, Number(bbox.h) * nh);
+          const baseFaceScale = (0.45 * vh) / facePxH;
+          scale = Math.max(fitScale, Math.min(LOUPE_MAX_SCALE, baseFaceScale * loupe.faceZoomFactor));
+        } else {
+          scale = Math.max(LOUPE_MIN_SCALE, Math.min(LOUPE_MAX_SCALE, fitScale * loupe.faceZoomFactor));
+        }
+      } else if (loupe.zoomMode === "fixed") {
+        scale = Math.max(LOUPE_MIN_SCALE, Math.min(LOUPE_MAX_SCALE, loupe.fixedScale));
+      }
+
+      const tx = vw * 0.5 - anchorX * scale + loupe.panX;
+      const ty = vh * 0.5 - anchorY * scale + loupe.panY;
+      return { scale, tx, ty, fitScale, vw, vh, nw, nh, anchorX, anchorY, useFaceAnchor };
+    }
+
+    function applyLoupeTransforms() {
+      if (!loupe.open) return;
+      let displayScale = null;
+      for (const paneKey of ["left", "right"]) {
+        const img = el(paneKey === "left" ? "loupe-img-left" : "loupe-img-right");
+        const tf = computePaneTransform(paneKey);
+        if (!tf) continue;
+        img.style.width = `${tf.nw}px`;
+        img.style.height = `${tf.nh}px`;
+        img.style.transform = `translate3d(${tf.tx.toFixed(2)}px, ${tf.ty.toFixed(2)}px, 0) scale(${tf.scale.toFixed(5)})`;
+        img.dataset.scale = tf.scale.toFixed(4);
+        img.dataset.tx = tf.tx.toFixed(2);
+        img.dataset.ty = tf.ty.toFixed(2);
+        if (paneKey === "left") displayScale = tf.scale;
+      }
+
+      const readout = el("loupe-zoom-readout");
+      if (loupe.zoomMode === "fit") {
+        readout.textContent = "FIT";
+      } else if (loupe.zoomMode === "face") {
+        const pct = displayScale ? Math.round(displayScale * 100) : 100;
+        readout.textContent = `FACE ${pct}%`;
+      } else {
+        readout.textContent = `${Math.round(loupe.fixedScale * 100)}%`;
+      }
+
+      el("loupe-zoom-fit").classList.toggle("is-active", loupe.zoomMode === "fit");
+      el("loupe-zoom-100").classList.toggle("is-active", loupe.zoomMode === "fixed" && Math.abs(loupe.fixedScale - 1) < 0.01);
+      el("loupe-zoom-200").classList.toggle("is-active", loupe.zoomMode === "fixed" && Math.abs(loupe.fixedScale - 2) < 0.01);
+      el("loupe-zoom-400").classList.toggle("is-active", loupe.zoomMode === "fixed" && Math.abs(loupe.fixedScale - 4) < 0.01);
+      el("loupe-face-snap").setAttribute("aria-pressed", String(loupe.faceSnap));
+    }
+
+    function setLoupeSourceBadge(paneKey, quality) {
+      const badge = el(paneKey === "left" ? "loupe-left-source" : "loupe-right-source");
+      badge.className = "badge";
+      if (quality === "FULLSIZE") {
+        badge.classList.add("fullsize");
+        badge.textContent = "FULLSIZE";
+        badge.title = "Loaded full-resolution image via /api/image/{id}?size=fullsize";
+      } else if (quality === "PREVIEW") {
+        badge.classList.add("warn");
+        badge.textContent = "PREVIEW";
+        badge.title = "Fallback to cached preview (X-Immich-Triage-Fallback: preview)";
+      } else if (quality === "ERROR") {
+        badge.classList.add("danger");
+        badge.textContent = "ERROR";
+        badge.title = "Failed to load image";
+      } else {
+        badge.textContent = "LOADING";
+        badge.title = "Fetching full-resolution image...";
+      }
+    }
+
+    async function fetchLoupeImageEntry(assetId) {
+      if (loupe.imageCache.has(assetId)) {
+        const cached = loupe.imageCache.get(assetId);
+        // Move to most-recently-used slot
+        loupe.imageCache.delete(assetId);
+        loupe.imageCache.set(assetId, cached);
+        return cached;
+      }
+      const resp = await fetch(`/api/image/${encodeURIComponent(assetId)}?size=fullsize`);
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      const fallback = (resp.headers.get("X-Immich-Triage-Fallback") || "").toLowerCase();
+      const quality = fallback === "preview" ? "PREVIEW" : "FULLSIZE";
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const entry = { url, quality, nw: 0, nh: 0 };
+      if (loupe.imageCache.size >= LOUPE_CACHE_LIMIT) {
+        const oldestKey = loupe.imageCache.keys().next().value;
+        const oldestVal = loupe.imageCache.get(oldestKey);
+        if (oldestVal && oldestVal.url) URL.revokeObjectURL(oldestVal.url);
+        loupe.imageCache.delete(oldestKey);
+      }
+      loupe.imageCache.set(assetId, entry);
+      return entry;
+    }
+
+    async function loadLoupePaneImage(paneKey, member) {
+      const token = ++loupe.reqSeq[paneKey];
+      const img = el(paneKey === "left" ? "loupe-img-left" : "loupe-img-right");
+      const statusEl = el(paneKey === "left" ? "loupe-status-left" : "loupe-status-right");
+      const meta = loupe.paneMeta[paneKey];
+      meta.member = member;
+      meta.assetId = member ? member.asset_id : null;
+
+      if (!member) {
+        img.removeAttribute("src");
+        meta.nw = 0;
+        meta.nh = 0;
+        setLoupeSourceBadge(paneKey, "ERROR");
+        return;
+      }
+
+      setLoupeSourceBadge(paneKey, "LOADING");
+      statusEl.textContent = "Loading full-res image...";
+      statusEl.hidden = false;
+
+      try {
+        const entry = await fetchLoupeImageEntry(member.asset_id);
+        if (token !== loupe.reqSeq[paneKey] || !loupe.open) return;
+
+        const waitLoad = new Promise((resolve, reject) => {
+          if (img.src === entry.url && img.complete && img.naturalWidth > 0) {
+            resolve();
+            return;
+          }
+          const onLoad = () => {
+            cleanup();
+            resolve();
+          };
+          const onErr = () => {
+            cleanup();
+            reject(new Error("Image decode error"));
+          };
+          const cleanup = () => {
+            img.removeEventListener("load", onLoad);
+            img.removeEventListener("error", onErr);
+          };
+          img.addEventListener("load", onLoad);
+          img.addEventListener("error", onErr);
+          img.src = entry.url;
+        });
+
+        await waitLoad;
+        if (token !== loupe.reqSeq[paneKey] || !loupe.open) return;
+        entry.nw = img.naturalWidth;
+        entry.nh = img.naturalHeight;
+        meta.nw = img.naturalWidth;
+        meta.nh = img.naturalHeight;
+        meta.quality = entry.quality;
+        setLoupeSourceBadge(paneKey, entry.quality);
+        statusEl.hidden = true;
+        applyLoupeTransforms();
+      } catch (err) {
+        if (token !== loupe.reqSeq[paneKey] || !loupe.open) return;
+        setLoupeSourceBadge(paneKey, "ERROR");
+        statusEl.textContent = `Could not load image (${err.message})`;
+        statusEl.hidden = false;
+      }
+    }
+
+    function formatExifSummary(member) {
+      if (!member) return "n/a";
+      const parts = [];
+      if (member.exif_exposure_time) {
+        const raw = String(member.exif_exposure_time);
+        parts.push(raw.endsWith("s") ? raw : `${raw}s`);
+      }
+      if (member.exif_iso != null) {
+        parts.push(`ISO ${member.exif_iso}`);
+      }
+      if (member.exif_f_number != null) {
+        const fnum = Number(member.exif_f_number);
+        parts.push(`f/${Number.isInteger(fnum) ? fnum : fnum.toFixed(1)}`);
+      }
+      return parts.length ? parts.join(" · ") : "n/a";
+    }
+
+    function formatEyesSummary(member) {
+      if (!member) return "n/a";
+      if (!member.face_count) return "No face";
+      const ear = member.ear_min != null ? `EAR ${Number(member.ear_min).toFixed(2)}` : `open ${Math.round(Number(member.eyes_open_score || 0) * 100)}%`;
+      return member.blink_detected ? `BLINK (${ear})` : `Open (${ear})`;
+    }
+
+    function renderLoupeDeltaBar(left, right) {
+      const bar = el("loupe-delta-bar");
+      if (!left || !right) {
+        bar.replaceChildren();
+        return;
+      }
+
+      const sharpL = Number(left.sharpness_subject || 0);
+      const sharpR = Number(right.sharpness_subject || 0);
+      const sharpPct = sharpL > 1e-6 ? ((sharpR - sharpL) / sharpL) * 100 : 0;
+      const sharpSign = sharpPct > 0 ? "+" : "";
+      const sharpCls = sharpPct > 2 ? "delta-pos" : (sharpPct < -2 ? "delta-neg" : "delta-neutral");
+
+      const eyesL = formatEyesSummary(left);
+      const eyesR = formatEyesSummary(right);
+      let eyesDeltaText = "Equal";
+      let eyesCls = "delta-neutral";
+      if (left.blink_detected && !right.blink_detected) {
+        eyesDeltaText = "Right open";
+        eyesCls = "delta-pos";
+      } else if (!left.blink_detected && right.blink_detected) {
+        eyesDeltaText = "Right blink";
+        eyesCls = "delta-neg";
+      } else if (left.face_count && right.face_count) {
+        const eyeDiff = Number(right.eyes_open_score || 0) - Number(left.eyes_open_score || 0);
+        if (Math.abs(eyeDiff) >= 0.05) {
+          eyesDeltaText = `${eyeDiff > 0 ? "+" : ""}${Math.round(eyeDiff * 100)}%`;
+          eyesCls = eyeDiff > 0 ? "delta-pos" : "delta-neg";
+        }
+      }
+
+      const exifL = formatExifSummary(left);
+      const exifR = formatExifSummary(right);
+      const exifSame = exifL === exifR;
+
+      const sizeL = Number(left.file_size_bytes || 0);
+      const sizeR = Number(right.file_size_bytes || 0);
+      let sizeDeltaText = "-";
+      let sizeCls = "delta-neutral";
+      if (sizeL > 0 && sizeR > 0) {
+        const sizePct = ((sizeR - sizeL) / sizeL) * 100;
+        sizeDeltaText = `${sizePct > 0 ? "+" : ""}${sizePct.toFixed(0)}%`;
+        sizeCls = sizePct > 3 ? "delta-pos" : (sizePct < -3 ? "delta-neg" : "delta-neutral");
+      }
+
+      const scoreL = Number(left.composite_score || 0);
+      const scoreR = Number(right.composite_score || 0);
+      const scoreDiff = scoreR - scoreL;
+      const scoreCls = scoreDiff > 0.5 ? "delta-pos" : (scoreDiff < -0.5 ? "delta-neg" : "delta-neutral");
+
+      bar.innerHTML = `
+        <div class="loupe-metric-cell">
+          <div class="loupe-metric-label"><span>Sharpness</span><span class="${sharpCls}">${sharpSign}${sharpPct.toFixed(0)}%</span></div>
+          <div class="loupe-metric-values">${sharpL.toFixed(1)} vs ${sharpR.toFixed(1)}</div>
+        </div>
+        <div class="loupe-metric-cell">
+          <div class="loupe-metric-label"><span>Blink / Eyes</span><span class="${eyesCls}">${escapeHtml(eyesDeltaText)}</span></div>
+          <div class="loupe-metric-values">${escapeHtml(eyesL)} vs ${escapeHtml(eyesR)}</div>
+        </div>
+        <div class="loupe-metric-cell">
+          <div class="loupe-metric-label"><span>EXIF Shutter / ISO / f</span><span class="delta-neutral">${exifSame ? "Match" : "Diff"}</span></div>
+          <div class="loupe-metric-values">${escapeHtml(exifL)} vs ${escapeHtml(exifR)}</div>
+        </div>
+        <div class="loupe-metric-cell">
+          <div class="loupe-metric-label"><span>File Size</span><span class="${sizeCls}">${escapeHtml(sizeDeltaText)}</span></div>
+          <div class="loupe-metric-values">${formatBytes(sizeL)} vs ${formatBytes(sizeR)}</div>
+        </div>
+        <div class="loupe-metric-cell">
+          <div class="loupe-metric-label"><span>Rank Score</span><span class="${scoreCls}">${scoreDiff >= 0 ? "+" : ""}${scoreDiff.toFixed(1)}</span></div>
+          <div class="loupe-metric-values">${scoreL.toFixed(1)} vs ${scoreR.toFixed(1)}</div>
+        </div>
+      `;
+    }
+
+    function renderLoupeFilmstrip(grp, winner, candidates, activeRight) {
+      const strip = el("loupe-filmstrip");
+      strip.replaceChildren();
+      for (const m of grp.members || []) {
+        const isWin = m.asset_id === winner.asset_id;
+        const isActive = activeRight && m.asset_id === activeRight.asset_id;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "filmstrip-item";
+        btn.setAttribute("role", "listitem");
+        btn.dataset.assetId = m.asset_id;
+        if (isWin) btn.classList.add("is-pinned");
+        if (isActive) {
+          btn.classList.add("is-active");
+          btn.setAttribute("aria-current", "true");
+        }
+        const img = document.createElement("img");
+        img.src = `/api/thumb/${encodeURIComponent(m.asset_id)}`;
+        img.alt = m.original_file_name || m.asset_id;
+        btn.appendChild(img);
+
+        const lbl = document.createElement("span");
+        lbl.className = "filmstrip-item-label";
+        lbl.textContent = isWin
+          ? "KEEP #1"
+          : `#${m.rank}${m.blink_detected ? " · BLINK" : ""}`;
+        btn.appendChild(lbl);
+
+        btn.addEventListener("click", () => {
+          if (isWin) {
+            showToast("Left pane pins KEEP #1. Select another frame or press 1 to promote.");
+            return;
+          }
+          const idx = candidates.findIndex((c) => c.asset_id === m.asset_id);
+          if (idx >= 0) {
+            loupe.candidateIdx = idx;
+            renderLoupe();
+          }
+        });
+        strip.appendChild(btn);
+      }
+    }
+
+    function renderLoupe({ resetView = false } = {}) {
+      const grp = getActiveLoupeGroup();
+      const { winner, candidates, right } = getLoupePair(grp);
+      if (!grp || !winner || !right) {
+        closeLoupe();
+        return;
+      }
+
+      const bothHaveFaces = hasFaceBbox(winner) && hasFaceBbox(right);
+      const anyFace = hasFaceBbox(winner) || hasFaceBbox(right);
+      if (loupe.faceSnapUserOverride === null) {
+        loupe.faceSnap = bothHaveFaces;
+        if (resetView) {
+          loupe.zoomMode = bothHaveFaces ? "face" : "fit";
+          loupe.faceZoomFactor = 1.0;
+          loupe.panX = 0;
+          loupe.panY = 0;
+        }
+      } else {
+        loupe.faceSnap = loupe.faceSnapUserOverride && anyFace;
+      }
+
+      el("loupe-group-meta").textContent =
+        `Group ${state.groupIdx + 1} / ${state.bursts.length} · ${grp.members.length} shots`;
+      el("loupe-left-rank").textContent = winner.is_user_override ? "KEEP (PICKED)" : "KEEP #1";
+      el("loupe-left-name").textContent = winner.original_file_name || winner.asset_id;
+      el("loupe-left-blink").hidden = !winner.blink_detected;
+
+      el("loupe-right-rank").textContent = `CANDIDATE #${right.rank} (${loupe.candidateIdx + 1}/${candidates.length})`;
+      el("loupe-right-name").textContent = right.original_file_name || right.asset_id;
+      el("loupe-right-blink").hidden = !right.blink_detected;
+
+      el("loupe-step-prev").disabled = candidates.length <= 1;
+      el("loupe-step-next").disabled = candidates.length <= 1;
+
+      renderLoupeDeltaBar(winner, right);
+      renderLoupeFilmstrip(grp, winner, candidates, right);
+
+      const leftChanged = loupe.paneMeta.left.assetId !== winner.asset_id;
+      const rightChanged = loupe.paneMeta.right.assetId !== right.asset_id;
+      loupe.paneMeta.left.member = winner;
+      loupe.paneMeta.right.member = right;
+
+      if (leftChanged) {
+        loadLoupePaneImage("left", winner);
+      }
+      if (rightChanged) {
+        loadLoupePaneImage("right", right);
+      }
+      applyLoupeTransforms();
+    }
+
+    function openLoupe(targetCandidateAssetId = null) {
+      const grp = state.bursts[state.groupIdx];
+      if (!grp || !grp.members || grp.members.length < 2) {
+        showToast("Need at least 2 frames in the burst group to compare.");
+        return;
+      }
+      loupe.savedScrollX = window.scrollX;
+      loupe.savedScrollY = window.scrollY;
+      loupe.groupId = grp.group_id;
+      loupe.faceSnapUserOverride = null;
+      loupe.panX = 0;
+      loupe.panY = 0;
+      loupe.faceZoomFactor = 1.0;
+      loupe.fixedScale = 1.0;
+
+      const winner =
+        grp.members.find((m) => m.asset_id === grp.winner_asset_id) ||
+        grp.members.find((m) => m.is_winner) ||
+        grp.members[0];
+      const candidates = grp.members.filter((m) => m.asset_id !== winner.asset_id);
+      if (targetCandidateAssetId) {
+        const idx = candidates.findIndex((c) => c.asset_id === targetCandidateAssetId);
+        loupe.candidateIdx = idx >= 0 ? idx : 0;
+      } else {
+        loupe.candidateIdx = 0;
+      }
+
+      // Reset pane assetIds so images reload/refresh cleanly on open
+      loupe.paneMeta.left.assetId = null;
+      loupe.paneMeta.right.assetId = null;
+      loupe.open = true;
+      if (!loupeDialog.open) {
+        loupeDialog.showModal();
+      }
+      renderLoupe({ resetView: true });
+      requestAnimationFrame(() => applyLoupeTransforms());
+    }
+
+    function closeLoupe() {
+      if (!loupe.open && !loupeDialog.open) return;
+      loupe.open = false;
+      loupe.dragActive = false;
+      if (loupeDialog.open) {
+        loupeDialog.close();
+      }
+      const sx = loupe.savedScrollX;
+      const sy = loupe.savedScrollY;
+      window.scrollTo(sx, sy);
+      requestAnimationFrame(() => window.scrollTo(sx, sy));
+    }
+
+    function stepLoupeCandidate(delta) {
+      const grp = getActiveLoupeGroup();
+      const { candidates } = getLoupePair(grp);
+      if (candidates.length <= 1) return;
+      loupe.candidateIdx = (loupe.candidateIdx + delta + candidates.length) % candidates.length;
+      renderLoupe({ resetView: false });
+    }
+
+    function setLoupeZoomPreset(preset) {
+      if (preset === "fit") {
+        loupe.zoomMode = "fit";
+        loupe.faceSnap = false;
+        loupe.faceSnapUserOverride = false;
+        loupe.panX = 0;
+        loupe.panY = 0;
+      } else {
+        const numeric = Number(preset);
+        if (!Number.isFinite(numeric) || numeric <= 0) return;
+        loupe.zoomMode = "fixed";
+        loupe.fixedScale = numeric;
+        loupe.panX = 0;
+        loupe.panY = 0;
+      }
+      applyLoupeTransforms();
+    }
+
+    function toggleLoupeFaceSnap() {
+      const grp = getActiveLoupeGroup();
+      const { winner, right } = getLoupePair(grp);
+      if (!hasFaceBbox(winner) && !hasFaceBbox(right)) {
+        showToast("No face bounding boxes detected in these frames.");
+        return;
+      }
+      const next = !loupe.faceSnap;
+      loupe.faceSnap = next;
+      loupe.faceSnapUserOverride = next;
+      loupe.panX = 0;
+      loupe.panY = 0;
+      if (next) {
+        loupe.zoomMode = "face";
+        loupe.faceZoomFactor = 1.0;
+      } else {
+        loupe.zoomMode = "fit";
+      }
+      applyLoupeTransforms();
+    }
+
+    function syncLoupeAfterRefresh(preferredGroupId, preferredRightAssetId = null) {
+      if (!loupe.open) return;
+      const idx = state.bursts.findIndex((g) => g.group_id === preferredGroupId);
+      if (idx < 0 || !state.bursts[idx].members || state.bursts[idx].members.length < 2) {
+        closeLoupe();
+        return;
+      }
+      state.groupIdx = idx;
+      loupe.groupId = preferredGroupId;
+      const grp = state.bursts[idx];
+      const winner =
+        grp.members.find((m) => m.asset_id === grp.winner_asset_id) ||
+        grp.members.find((m) => m.is_winner) ||
+        grp.members[0];
+      const candidates = grp.members.filter((m) => m.asset_id !== winner.asset_id);
+      if (preferredRightAssetId) {
+        const foundIdx = candidates.findIndex((c) => c.asset_id === preferredRightAssetId);
+        if (foundIdx >= 0) {
+          loupe.candidateIdx = foundIdx;
+        }
+      }
+      if (loupe.candidateIdx >= candidates.length) {
+        loupe.candidateIdx = Math.max(0, candidates.length - 1);
+      }
+      renderLoupe({ resetView: false });
+    }
+
+    async function promoteLoupeRightCandidate() {
+      const grp = getActiveLoupeGroup();
+      const { winner, right } = getLoupePair(grp);
+      if (!grp || !right) return;
+      const prevWinnerId = winner ? winner.asset_id : null;
+      await setBurstWinner(grp.group_id, right.asset_id);
+      syncLoupeAfterRefresh(grp.group_id, prevWinnerId);
+    }
+
+    async function actionOnLoupeRightCandidate(action) {
+      const grp = getActiveLoupeGroup();
+      const { right } = getLoupePair(grp);
+      if (!grp || !right) return;
+      await runAction(action, false, [right.asset_id]);
+      if (action !== "trash") {
+        syncLoupeAfterRefresh(grp.group_id);
+      }
+    }
+
+    function attachLoupeViewportInteractions(viewportEl, paneKey) {
+      viewportEl.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        loupe.dragActive = true;
+        loupe.dragPointerId = e.pointerId;
+        loupe.dragStartX = e.clientX;
+        loupe.dragStartY = e.clientY;
+        loupe.dragOriginPanX = loupe.panX;
+        loupe.dragOriginPanY = loupe.panY;
+        viewportEl.classList.add("is-dragging");
+        if (viewportEl.setPointerCapture) {
+          viewportEl.setPointerCapture(e.pointerId);
+        }
+      });
+
+      viewportEl.addEventListener("pointermove", (e) => {
+        if (!loupe.dragActive || e.pointerId !== loupe.dragPointerId) return;
+        loupe.panX = loupe.dragOriginPanX + (e.clientX - loupe.dragStartX);
+        loupe.panY = loupe.dragOriginPanY + (e.clientY - loupe.dragStartY);
+        applyLoupeTransforms();
+      });
+
+      const endDrag = (e) => {
+        if (!loupe.dragActive || e.pointerId !== loupe.dragPointerId) return;
+        loupe.dragActive = false;
+        loupe.dragPointerId = null;
+        viewportEl.classList.remove("is-dragging");
+        if (viewportEl.releasePointerCapture && viewportEl.hasPointerCapture(e.pointerId)) {
+          viewportEl.releasePointerCapture(e.pointerId);
+        }
+      };
+      viewportEl.addEventListener("pointerup", endDrag);
+      viewportEl.addEventListener("pointercancel", endDrag);
+
+      viewportEl.addEventListener("wheel", (e) => {
+        e.preventDefault();
+        const tf = computePaneTransform(paneKey);
+        if (!tf) return;
+        const rect = viewportEl.getBoundingClientRect();
+        const mx = e.clientX - rect.left;
+        const my = e.clientY - rect.top;
+        const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+
+        const ix = (mx - tf.tx) / tf.scale;
+        const iy = (my - tf.ty) / tf.scale;
+
+        if (loupe.zoomMode === "face") {
+          loupe.faceZoomFactor = Math.max(0.25, Math.min(8.0, loupe.faceZoomFactor * factor));
+        } else {
+          loupe.zoomMode = "fixed";
+          loupe.fixedScale = Math.max(
+            Math.min(tf.fitScale, LOUPE_MIN_SCALE),
+            Math.min(LOUPE_MAX_SCALE, tf.scale * factor)
+          );
+        }
+
+        const nextTf = computePaneTransform(paneKey);
+        if (!nextTf) return;
+        const desiredTx = mx - ix * nextTf.scale;
+        const desiredTy = my - iy * nextTf.scale;
+        loupe.panX = desiredTx - (nextTf.vw * 0.5 - nextTf.anchorX * nextTf.scale);
+        loupe.panY = desiredTy - (nextTf.vh * 0.5 - nextTf.anchorY * nextTf.scale);
+        applyLoupeTransforms();
+      }, { passive: false });
+    }
+
+    attachLoupeViewportInteractions(el("loupe-viewport-left"), "left");
+    attachLoupeViewportInteractions(el("loupe-viewport-right"), "right");
+
+    if (typeof ResizeObserver !== "undefined") {
+      const loupeResizeObserver = new ResizeObserver(() => {
+        if (loupe.open) applyLoupeTransforms();
+      });
+      loupeResizeObserver.observe(el("loupe-stage"));
+    }
+
+    loupeDialog.addEventListener("cancel", (e) => {
+      e.preventDefault();
+      closeLoupe();
+    });
+
+    el("loupe-close").addEventListener("click", closeLoupe);
+    el("loupe-zoom-fit").addEventListener("click", () => setLoupeZoomPreset("fit"));
+    el("loupe-zoom-100").addEventListener("click", () => setLoupeZoomPreset("1"));
+    el("loupe-zoom-200").addEventListener("click", () => setLoupeZoomPreset("2"));
+    el("loupe-zoom-400").addEventListener("click", () => setLoupeZoomPreset("4"));
+    el("loupe-face-snap").addEventListener("click", toggleLoupeFaceSnap);
+    el("loupe-step-prev").addEventListener("click", () => stepLoupeCandidate(-1));
+    el("loupe-step-next").addEventListener("click", () => stepLoupeCandidate(1));
+    el("loupe-promote").addEventListener("click", promoteLoupeRightCandidate);
+    el("loupe-archive").addEventListener("click", () => actionOnLoupeRightCandidate("archive"));
+    el("loupe-trash").addEventListener("click", () => actionOnLoupeRightCandidate("trash"));
+
     function activeSelectionIds() {
       if (state.view === "bursts") {
         return Array.from(state.burstSelected);
@@ -1248,6 +2410,8 @@
       renderBurstGroup();
     });
 
+    el("btn-burst-compare").addEventListener("click", () => openLoupe(null));
+
     el("btn-select-losers").addEventListener("click", () => {
       syncBurstSelection();
       renderBurstGroup();
@@ -1355,13 +2519,17 @@
     });
 
     const trashDialog = el("trash-dialog");
-    trashDialog.addEventListener("close", () => {
+    trashDialog.addEventListener("close", async () => {
       const decision = trashDialog.returnValue;
       trashDialog.returnValue = "";
       const ids = state.pendingTrashIds.slice();
       state.pendingTrashIds = [];
       if (decision === "confirm" && ids.length) {
-        runAction("trash", true, ids);
+        const activeGroupId = loupe.open ? loupe.groupId : null;
+        await runAction("trash", true, ids);
+        if (activeGroupId) {
+          syncLoupeAfterRefresh(activeGroupId);
+        }
       }
     });
 
@@ -1372,6 +2540,42 @@
       if (e.metaKey || e.ctrlKey || e.altKey) return;
 
       const key = e.key.toLowerCase();
+
+      if (loupe.open || loupeDialog.open) {
+        if (e.key === "Escape" || key === "c") {
+          e.preventDefault();
+          closeLoupe();
+        } else if (e.key === "ArrowRight") {
+          e.preventDefault();
+          stepLoupeCandidate(1);
+        } else if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          stepLoupeCandidate(-1);
+        } else if (key === "f") {
+          e.preventDefault();
+          toggleLoupeFaceSnap();
+        } else if (key === "0") {
+          e.preventDefault();
+          setLoupeZoomPreset("fit");
+        } else if (key === "1") {
+          e.preventDefault();
+          promoteLoupeRightCandidate();
+        } else if (key === "a") {
+          e.preventDefault();
+          actionOnLoupeRightCandidate("archive");
+        } else if (key === "d") {
+          e.preventDefault();
+          actionOnLoupeRightCandidate("trash");
+        }
+        return;
+      }
+
+      if (key === "c" && state.view === "bursts") {
+        e.preventDefault();
+        openLoupe(null);
+        return;
+      }
+
       if (key === "j" || e.key === "ArrowRight") {
         if (state.view === "bursts" && state.bursts.length) {
           state.groupIdx = (state.groupIdx + 1) % state.bursts.length;
