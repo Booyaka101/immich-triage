@@ -758,8 +758,15 @@ def test_config_env_and_cli_flags_for_tier2_and_composite(
     assert s_override.tier2_score_gap_threshold == 9.0
     assert s_override.best_eyes_composite is False
 
+    import re
+
     runner = CliRunner()
-    help_res = runner.invoke(cli_app, ["scan", "--help"], env={"COLUMNS": "160"})
+    help_res = runner.invoke(
+        cli_app,
+        ["scan", "--help"],
+        env={"COLUMNS": "160", "NO_COLOR": "1", "TERM": "dumb"},
+    )
     assert help_res.exit_code == 0
-    assert "--tier2-score-gap" in help_res.stdout
-    assert "--best-eyes-composite" in help_res.stdout
+    clean_out = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", help_res.stdout)
+    assert "--tier2-score-gap" in clean_out
+    assert "--best-eyes-composite" in clean_out
