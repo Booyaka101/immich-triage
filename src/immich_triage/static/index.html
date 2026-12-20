@@ -1133,6 +1133,7 @@
       dragOriginPanX: 0,
       dragOriginPanY: 0,
       reqSeq: { left: 0, right: 0 },
+      actionInFlight: false,
       paneMeta: {
         left: { assetId: null, member: null, nw: 0, nh: 0, quality: "LOADING" },
         right: { assetId: null, member: null, nw: 0, nh: 0, quality: "LOADING" },
@@ -1668,16 +1669,21 @@
       return state.bursts[state.groupIdx] || null;
     }
 
-    function getLoupePair(grp) {
+    function getLoupeWinnerAndCandidates(grp) {
       if (!grp || !grp.members || grp.members.length < 2) {
-        return { winner: null, candidates: [], right: null };
+        return { winner: null, candidates: [] };
       }
       const winner =
         grp.members.find((m) => m.asset_id === grp.winner_asset_id) ||
         grp.members.find((m) => m.is_winner) ||
         grp.members[0];
       const candidates = grp.members.filter((m) => m.asset_id !== winner.asset_id);
-      if (!candidates.length) {
+      return { winner, candidates };
+    }
+
+    function getLoupePair(grp) {
+      const { winner, candidates } = getLoupeWinnerAndCandidates(grp);
+      if (!winner || !candidates.length) {
         return { winner, candidates: [], right: null };
       }
       const safeIdx = ((loupe.candidateIdx % candidates.length) + candidates.length) % candidates.length;
@@ -1695,32 +1701,35 @@
       if (!nw || !nh) return null;
 
       const fitScale = Math.min(vw / nw, vh / nh);
+      const minScale = Math.min(fitScale, LOUPE_MIN_SCALE);
       const bbox = hasFaceBbox(meta.member) ? meta.member.face_bbox : null;
-      const useFaceAnchor = Boolean(loupe.faceSnap && bbox);
+      const useFaceAnchor = Boolean(loupe.faceSnap && bbox && loupe.zoomMode !== "fit");
 
       let anchorX = nw * 0.5;
       let anchorY = nh * 0.5;
+      let baseFaceScale = fitScale;
       if (useFaceAnchor) {
         anchorX = (Number(bbox.x) + Number(bbox.w) * 0.5) * nw;
         anchorY = (Number(bbox.y) + Number(bbox.h) * 0.5) * nh;
+        const facePxW = Math.max(1, Number(bbox.w) * nw);
+        const facePxH = Math.max(1, Number(bbox.h) * nh);
+        baseFaceScale = Math.min((0.45 * vh) / facePxH, (0.75 * vw) / facePxW);
       }
 
       let scale = fitScale;
       if (loupe.zoomMode === "face") {
         if (useFaceAnchor) {
-          const facePxH = Math.max(1, Number(bbox.h) * nh);
-          const baseFaceScale = (0.45 * vh) / facePxH;
           scale = Math.max(fitScale, Math.min(LOUPE_MAX_SCALE, baseFaceScale * loupe.faceZoomFactor));
         } else {
-          scale = Math.max(LOUPE_MIN_SCALE, Math.min(LOUPE_MAX_SCALE, fitScale * loupe.faceZoomFactor));
+          scale = Math.max(minScale, Math.min(LOUPE_MAX_SCALE, fitScale * loupe.faceZoomFactor));
         }
       } else if (loupe.zoomMode === "fixed") {
-        scale = Math.max(LOUPE_MIN_SCALE, Math.min(LOUPE_MAX_SCALE, loupe.fixedScale));
+        scale = Math.max(minScale, Math.min(LOUPE_MAX_SCALE, loupe.fixedScale));
       }
 
       const tx = vw * 0.5 - anchorX * scale + loupe.panX;
       const ty = vh * 0.5 - anchorY * scale + loupe.panY;
-      return { scale, tx, ty, fitScale, vw, vh, nw, nh, anchorX, anchorY, useFaceAnchor };
+      return { scale, tx, ty, fitScale, minScale, baseFaceScale, vw, vh, nw, nh, anchorX, anchorY, useFaceAnchor };
     }
 
     function applyLoupeTransforms() {
@@ -1736,7 +1745,7 @@
         img.dataset.scale = tf.scale.toFixed(4);
         img.dataset.tx = tf.tx.toFixed(2);
         img.dataset.ty = tf.ty.toFixed(2);
-        if (paneKey === "left") displayScale = tf.scale;
+        if (paneKey === "left" || displayScale === null) displayScale = tf.scale;
       }
 
       const readout = el("loupe-zoom-readout");
@@ -1795,10 +1804,16 @@
       const url = URL.createObjectURL(blob);
       const entry = { url, quality, nw: 0, nh: 0 };
       if (loupe.imageCache.size >= LOUPE_CACHE_LIMIT) {
-        const oldestKey = loupe.imageCache.keys().next().value;
-        const oldestVal = loupe.imageCache.get(oldestKey);
-        if (oldestVal && oldestVal.url) URL.revokeObjectURL(oldestVal.url);
-        loupe.imageCache.delete(oldestKey);
+        const protectedIds = new Set(
+          [loupe.paneMeta.left.assetId, loupe.paneMeta.right.assetId].filter(Boolean)
+        );
+        for (const candidateKey of loupe.imageCache.keys()) {
+          if (protectedIds.has(candidateKey)) continue;
+          const oldestVal = loupe.imageCache.get(candidateKey);
+          if (oldestVal && oldestVal.url) URL.revokeObjectURL(oldestVal.url);
+          loupe.imageCache.delete(candidateKey);
+          break;
+        }
       }
       loupe.imageCache.set(assetId, entry);
       return entry;
@@ -1862,25 +1877,35 @@
         applyLoupeTransforms();
       } catch (err) {
         if (token !== loupe.reqSeq[paneKey] || !loupe.open) return;
+        img.removeAttribute("src");
+        meta.nw = 0;
+        meta.nh = 0;
+        meta.quality = "ERROR";
         setLoupeSourceBadge(paneKey, "ERROR");
         statusEl.textContent = `Could not load image (${err.message})`;
         statusEl.hidden = false;
+        applyLoupeTransforms();
       }
     }
 
     function formatExifSummary(member) {
       if (!member) return "n/a";
       const parts = [];
-      if (member.exif_exposure_time) {
-        const raw = String(member.exif_exposure_time);
-        parts.push(raw.endsWith("s") ? raw : `${raw}s`);
+      const rawExp = member.exif_exposure_time != null ? String(member.exif_exposure_time).trim() : "";
+      if (rawExp) {
+        parts.push(rawExp.endsWith("s") ? rawExp : `${rawExp}s`);
       }
-      if (member.exif_iso != null) {
-        parts.push(`ISO ${member.exif_iso}`);
+      if (member.exif_iso !== null && member.exif_iso !== undefined && member.exif_iso !== "") {
+        const isoNum = Number(member.exif_iso);
+        if (Number.isFinite(isoNum) && isoNum > 0) {
+          parts.push(`ISO ${Math.round(isoNum)}`);
+        }
       }
-      if (member.exif_f_number != null) {
+      if (member.exif_f_number !== null && member.exif_f_number !== undefined && member.exif_f_number !== "") {
         const fnum = Number(member.exif_f_number);
-        parts.push(`f/${Number.isInteger(fnum) ? fnum : fnum.toFixed(1)}`);
+        if (Number.isFinite(fnum) && fnum > 0) {
+          parts.push(`f/${Number.isInteger(fnum) ? fnum : fnum.toFixed(1)}`);
+        }
       }
       return parts.length ? parts.join(" · ") : "n/a";
     }
@@ -1907,15 +1932,23 @@
 
       const eyesL = formatEyesSummary(left);
       const eyesR = formatEyesSummary(right);
-      let eyesDeltaText = "Equal";
+      let eyesDeltaText = "-";
       let eyesCls = "delta-neutral";
-      if (left.blink_detected && !right.blink_detected) {
+      if (!left.face_count && !right.face_count) {
+        eyesDeltaText = "No faces";
+      } else if (left.face_count && !right.face_count) {
+        eyesDeltaText = "No face right";
+      } else if (!left.face_count && right.face_count) {
+        eyesDeltaText = right.blink_detected ? "Right blink" : "Face on right";
+        eyesCls = right.blink_detected ? "delta-neg" : "delta-neutral";
+      } else if (left.blink_detected && !right.blink_detected) {
         eyesDeltaText = "Right open";
         eyesCls = "delta-pos";
       } else if (!left.blink_detected && right.blink_detected) {
         eyesDeltaText = "Right blink";
         eyesCls = "delta-neg";
-      } else if (left.face_count && right.face_count) {
+      } else {
+        eyesDeltaText = "Equal";
         const eyeDiff = Number(right.eyes_open_score || 0) - Number(left.eyes_open_score || 0);
         if (Math.abs(eyeDiff) >= 0.05) {
           eyesDeltaText = `${eyeDiff > 0 ? "+" : ""}${Math.round(eyeDiff * 100)}%`;
@@ -2026,9 +2059,25 @@
           loupe.faceZoomFactor = 1.0;
           loupe.panX = 0;
           loupe.panY = 0;
+        } else if (bothHaveFaces && loupe.zoomMode === "fit") {
+          loupe.zoomMode = "face";
+          loupe.faceZoomFactor = 1.0;
+          loupe.panX = 0;
+          loupe.panY = 0;
+        } else if (!bothHaveFaces && loupe.zoomMode === "face") {
+          loupe.zoomMode = "fit";
+          loupe.faceZoomFactor = 1.0;
+          loupe.panX = 0;
+          loupe.panY = 0;
         }
       } else {
         loupe.faceSnap = loupe.faceSnapUserOverride && anyFace;
+        if (!loupe.faceSnap && loupe.zoomMode === "face") {
+          loupe.zoomMode = "fit";
+          loupe.faceZoomFactor = 1.0;
+          loupe.panX = 0;
+          loupe.panY = 0;
+        }
       }
 
       el("loupe-group-meta").textContent =
@@ -2076,11 +2125,7 @@
       loupe.faceZoomFactor = 1.0;
       loupe.fixedScale = 1.0;
 
-      const winner =
-        grp.members.find((m) => m.asset_id === grp.winner_asset_id) ||
-        grp.members.find((m) => m.is_winner) ||
-        grp.members[0];
-      const candidates = grp.members.filter((m) => m.asset_id !== winner.asset_id);
+      const { candidates } = getLoupeWinnerAndCandidates(grp);
       if (targetCandidateAssetId) {
         const idx = candidates.findIndex((c) => c.asset_id === targetCandidateAssetId);
         loupe.candidateIdx = idx >= 0 ? idx : 0;
@@ -2167,14 +2212,15 @@
         closeLoupe();
         return;
       }
+      const groupChanged = state.groupIdx !== idx;
       state.groupIdx = idx;
       loupe.groupId = preferredGroupId;
+      if (groupChanged) {
+        syncBurstSelection();
+        renderBurstGroup();
+      }
       const grp = state.bursts[idx];
-      const winner =
-        grp.members.find((m) => m.asset_id === grp.winner_asset_id) ||
-        grp.members.find((m) => m.is_winner) ||
-        grp.members[0];
-      const candidates = grp.members.filter((m) => m.asset_id !== winner.asset_id);
+      const { candidates } = getLoupeWinnerAndCandidates(grp);
       if (preferredRightAssetId) {
         const foundIdx = candidates.findIndex((c) => c.asset_id === preferredRightAssetId);
         if (foundIdx >= 0) {
@@ -2188,21 +2234,33 @@
     }
 
     async function promoteLoupeRightCandidate() {
+      if (loupe.actionInFlight) return;
       const grp = getActiveLoupeGroup();
       const { winner, right } = getLoupePair(grp);
       if (!grp || !right) return;
       const prevWinnerId = winner ? winner.asset_id : null;
-      await setBurstWinner(grp.group_id, right.asset_id);
-      syncLoupeAfterRefresh(grp.group_id, prevWinnerId);
+      loupe.actionInFlight = true;
+      try {
+        await setBurstWinner(grp.group_id, right.asset_id);
+        syncLoupeAfterRefresh(grp.group_id, prevWinnerId);
+      } finally {
+        loupe.actionInFlight = false;
+      }
     }
 
     async function actionOnLoupeRightCandidate(action) {
+      if (loupe.actionInFlight) return;
       const grp = getActiveLoupeGroup();
       const { right } = getLoupePair(grp);
       if (!grp || !right) return;
-      await runAction(action, false, [right.asset_id]);
-      if (action !== "trash") {
-        syncLoupeAfterRefresh(grp.group_id);
+      loupe.actionInFlight = true;
+      try {
+        await runAction(action, false, [right.asset_id]);
+        if (action !== "trash") {
+          syncLoupeAfterRefresh(grp.group_id);
+        }
+      } finally {
+        loupe.actionInFlight = false;
       }
     }
 
@@ -2253,11 +2311,16 @@
         const iy = (my - tf.ty) / tf.scale;
 
         if (loupe.zoomMode === "face") {
-          loupe.faceZoomFactor = Math.max(0.25, Math.min(8.0, loupe.faceZoomFactor * factor));
+          const baseScale = tf.useFaceAnchor ? tf.baseFaceScale : tf.fitScale;
+          const minFactor = tf.useFaceAnchor
+            ? Math.max(0.25, tf.fitScale / Math.max(1e-6, baseScale))
+            : Math.max(0.1, tf.minScale / Math.max(1e-6, baseScale));
+          const maxFactor = Math.max(minFactor, LOUPE_MAX_SCALE / Math.max(1e-6, baseScale));
+          loupe.faceZoomFactor = Math.max(minFactor, Math.min(maxFactor, loupe.faceZoomFactor * factor));
         } else {
           loupe.zoomMode = "fixed";
           loupe.fixedScale = Math.max(
-            Math.min(tf.fitScale, LOUPE_MIN_SCALE),
+            tf.minScale,
             Math.min(LOUPE_MAX_SCALE, tf.scale * factor)
           );
         }
@@ -2543,12 +2606,16 @@
           syncLoupeAfterRefresh(activeGroupId);
         }
       }
+      if (loupe.open && loupeDialog.open) {
+        loupeDialog.focus({ preventScroll: true });
+      }
     });
 
     document.addEventListener("keydown", (e) => {
       if (trashDialog.open) return;
-      const tag = e.target && e.target.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      const target = e.target;
+      const tag = target && target.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (target && target.isContentEditable)) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
 
       const key = e.key.toLowerCase();
@@ -2628,6 +2695,7 @@
       } else if (key === "d") {
         runAction("trash", false);
       } else if ((e.key === " " || key === "x") && state.view === "junk") {
+        if (e.key === " " && tag === "BUTTON") return;
         const focused = state.junk[state.junkFocusIdx];
         if (focused) {
           e.preventDefault();

@@ -623,19 +623,40 @@ async def test_fullsize_image_proxy_cache_lru_traversal_and_fallback(tmp_path: P
         cached_total = sum(p.stat().st_size for p in settings.fullsize_cache_dir.iterdir() if p.is_file())
         assert cached_total <= 1300
 
-        # 4. Immich 404 on fullsize falls back to cached preview with X-Immich-Triage-Fallback: preview
+        # 4. Immich 404 on fullsize falls back to cached preview with X-Immich-Triage-Fallback: preview and no-store
         r_404_fb = client.get("/api/image/asset-missing-full?size=fullsize")
         assert r_404_fb.status_code == 200
         assert r_404_fb.content == preview_bytes
         assert r_404_fb.headers.get("X-Immich-Triage-Fallback") == "preview"
+        assert r_404_fb.headers.get("Cache-Control") == "no-store"
 
-        # 5. Immich 400 on fullsize also falls back to cached preview
+        # 4b. Immich 404 on fullsize when preview is NOT cached locally still falls back to remote preview
+        mock_state.fullsize_status_code = 404
+        (settings.fullsize_cache_dir / "asset-b.jpg").unlink(missing_ok=True)
+        (settings.thumbs_dir / "asset-b.jpg").unlink(missing_ok=True)
+        r_404_remote_fb = client.get("/api/image/asset-b?size=fullsize")
+        assert r_404_remote_fb.status_code == 200
+        assert r_404_remote_fb.content == preview_bytes
+        assert r_404_remote_fb.headers.get("X-Immich-Triage-Fallback") == "preview"
+        assert r_404_remote_fb.headers.get("Cache-Control") == "no-store"
+        mock_state.fullsize_status_code = None
+
+        # 4c. Single file larger than fullsize_cache_max_bytes is served cleanly without breaking cap
+        oversized = b"\xff\xd8\xff\xe0" + (b"Z" * 2000)
+        mock_state.fullsize_thumbnails["asset-big"] = oversized
+        r_big = client.get("/api/image/asset-big?size=fullsize")
+        assert r_big.status_code == 200
+        assert r_big.content == oversized
+        assert not (settings.fullsize_cache_dir / "asset-big.jpg").exists()
+
+        # 5. Immich 400 on fullsize also falls back to cached preview with no-store
         mock_state.fullsize_status_code = 400
         (settings.fullsize_cache_dir / "asset-a.jpg").unlink(missing_ok=True)
         r_400_fb = client.get("/api/image/asset-a?size=fullsize")
         assert r_400_fb.status_code == 200
         assert r_400_fb.content == preview_bytes
         assert r_400_fb.headers.get("X-Immich-Triage-Fallback") == "preview"
+        assert r_400_fb.headers.get("Cache-Control") == "no-store"
 
     await mock_client.close()
 
@@ -864,6 +885,230 @@ async def test_ui_loupe_worked_example_with_playwright(tmp_path: Path) -> None:
         pw_thread.start()
         pw_thread.join(timeout=45.0)
         assert not pw_thread.is_alive(), "Playwright loupe test timed out"
+        if err_box:
+            raise err_box[0]
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+        await mock_client.close()
+
+
+@pytest.mark.asyncio
+async def test_ui_loupe_edge_cases_mixed_zero_face_resize_and_archive(tmp_path: Path) -> None:
+    playwright_sync = pytest.importorskip("playwright.sync_api")
+
+    settings = resolve_settings(data_dir=tmp_path / "loupe_edge_data")
+    settings.thumbs_dir.mkdir(parents=True, exist_ok=True)
+
+    # Group 1: mixed face/no-face burst (winner has face, #2 has NO face, #3 has face)
+    # Group 2: 0-face landscape burst (2 shots, no faces)
+    g1_ids = [f"33333333-3333-4333-8333-33333333330{i}" for i in range(1, 4)]
+    g2_ids = [f"44444444-4444-4444-8444-44444444440{i}" for i in range(1, 3)]
+    img_face = make_sharp_portrait_jpeg(eyes_open=True)
+    img_blur = make_motion_blurred_jpeg(21)
+    img_screen = make_screenshot_jpeg()  # tall portrait aspect ratio (1080x2340 scaled)
+
+    all_bytes = {
+        g1_ids[0]: img_face,
+        g1_ids[1]: img_blur,
+        g1_ids[2]: img_screen,
+        g2_ids[0]: img_blur,
+        g2_ids[1]: img_blur,
+    }
+    for sid, raw in all_bytes.items():
+        (settings.thumbs_dir / f"{sid}.jpg").write_bytes(raw)
+
+    dtos = [
+        make_immich_asset_dto(g1_ids[0], file_name="MIX_01_face.jpg", width=720, height=720),
+        make_immich_asset_dto(g1_ids[1], file_name="MIX_02_noface.jpg", width=720, height=720),
+        make_immich_asset_dto(g1_ids[2], file_name="MIX_03_portrait_face.jpg", width=540, height=1170),
+        make_immich_asset_dto(g2_ids[0], file_name="ZERO_01.jpg", width=800, height=600),
+        make_immich_asset_dto(g2_ids[1], file_name="ZERO_02.jpg", width=800, height=600),
+    ]
+
+    def _rec(sid: str, score: float, bbox: tuple[float, float, float, float] | None) -> AssetScoreRecord:
+        return AssetScoreRecord(
+            asset_id=sid,
+            model_key="ViT-B-32:test",
+            sharpness_subject=score * 2.0,
+            sharpness_global=score * 1.5,
+            face_count=1 if bbox else 0,
+            eyes_open_score=0.9 if bbox else 0.5,
+            blink_detected=False,
+            ear_min=0.32 if bbox else None,
+            clip_quality_score=0.85,
+            luma_mean=130.0,
+            dark_clip_ratio=0.0,
+            bright_clip_ratio=0.0,
+            exposure_flag="ok",
+            meme_score=0.01,
+            screenshot_score=0.01,
+            receipt_score=0.01,
+            document_score=0.01,
+            junk_score=0.0,
+            junk_category=None,
+            junk_reasons=[],
+            composite_score=score,
+            face_x=bbox[0] if bbox else None,
+            face_y=bbox[1] if bbox else None,
+            face_w=bbox[2] if bbox else None,
+            face_h=bbox[3] if bbox else None,
+        )
+
+    scores = [
+        _rec(g1_ids[0], 90.0, (0.30, 0.20, 0.36, 0.46)),
+        _rec(g1_ids[1], 70.0, None),
+        _rec(g1_ids[2], 65.0, (0.25, 0.15, 0.40, 0.25)),
+        _rec(g2_ids[0], 80.0, None),
+        _rec(g2_ids[1], 60.0, None),
+    ]
+    bursts = [
+        BurstGroupRecord(
+            group_id="dup:mixed-face",
+            source="immich_duplicate",
+            winner_asset_id=g1_ids[0],
+            members=[
+                BurstMemberRecord(g1_ids[0], 1, 90.0, True, False, ["KEEP #1"]),
+                BurstMemberRecord(g1_ids[1], 2, 70.0, False, False, ["No face"]),
+                BurstMemberRecord(g1_ids[2], 3, 65.0, False, False, ["Portrait"]),
+            ],
+        ),
+        BurstGroupRecord(
+            group_id="dup:zero-face",
+            source="immich_duplicate",
+            winner_asset_id=g2_ids[0],
+            members=[
+                BurstMemberRecord(g2_ids[0], 1, 80.0, True, False, ["KEEP #1"]),
+                BurstMemberRecord(g2_ids[1], 2, 60.0, False, False, ["Softer"]),
+            ],
+        ),
+    ]
+    async with TriageDB(settings.db_path) as db:
+        await db.upsert_assets([ImmichAsset.from_api(d) for d in dtos])
+        await db.upsert_scores(scores)
+        await db.replace_burst_groups(bursts)
+
+    mock_state = MockImmichState(
+        assets=dtos,
+        thumbnails=all_bytes,
+        fullsize_thumbnails=all_bytes,
+    )
+    mock_client = ImmichClient(
+        "http://mock.local",
+        mock_state.api_key,
+        transport=httpx.ASGITransport(app=create_mock_immich_app(mock_state)),
+    )
+    app = create_app(settings, dry_run=False, client_override=mock_client)
+
+    port = _find_free_port()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+
+    deadline = time.time() + 10.0
+    while not server.started and time.time() < deadline:
+        time.sleep(0.05)
+    assert server.started
+
+    def _drive_edges() -> None:
+        errors: list[str] = []
+        with playwright_sync.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page(viewport={"width": 1366, "height": 860})
+            page.on("pageerror", lambda err: errors.append(f"pageerror: {err}"))
+            page.on(
+                "console",
+                lambda msg: errors.append(f"console.{msg.type}: {msg.text}")
+                if msg.type == "error"
+                else None,
+            )
+            page.goto(f"http://127.0.0.1:{port}", wait_until="networkidle")
+            page.wait_for_selector("#burst-grid .card")
+
+            # Group 1 (dup:mixed-face): default candidate #2 has no face -> opens in FIT with Face-Snap OFF
+            page.keyboard.press("c")
+            page.wait_for_selector("#loupe-dialog[open]")
+            page.wait_for_function(
+                "document.getElementById('loupe-left-source').textContent === 'FULLSIZE' && "
+                "document.getElementById('loupe-right-source').textContent === 'FULLSIZE'"
+            )
+            assert page.locator("#loupe-face-snap").get_attribute("aria-pressed") == "false"
+            assert page.locator("#loupe-zoom-readout").inner_text() == "FIT"
+            assert "NO FACE RIGHT" in page.locator("#loupe-delta-bar").inner_text().upper()
+
+            # Step right to #3 (portrait WITH face) -> auto-enables Face-Snap & FACE readout
+            page.keyboard.press("ArrowRight")
+            page.wait_for_function(
+                "document.getElementById('loupe-right-name').textContent.includes('MIX_03_portrait_face.jpg') && "
+                "document.getElementById('loupe-right-source').textContent === 'FULLSIZE'"
+            )
+            assert page.locator("#loupe-face-snap").get_attribute("aria-pressed") == "true"
+            assert page.locator("#loupe-zoom-readout").inner_text().startswith("FACE ")
+
+            # Resize viewport -> scale recalculates cleanly without errors
+            scale_before_resize = float(page.locator("#loupe-img-right").get_attribute("data-scale"))
+            page.set_viewport_size({"width": 960, "height": 640})
+            page.wait_for_timeout(150)
+            scale_after_resize = float(page.locator("#loupe-img-right").get_attribute("data-scale"))
+            assert scale_after_resize != scale_before_resize
+
+            # Step back to #2 (no face) -> cleanly drops back to FIT (not stuck on FACE readout!)
+            page.keyboard.press("ArrowLeft")
+            page.wait_for_function(
+                "document.getElementById('loupe-right-name').textContent.includes('MIX_02_noface.jpg')"
+            )
+            assert page.locator("#loupe-face-snap").get_attribute("aria-pressed") == "false"
+            assert page.locator("#loupe-zoom-readout").inner_text() == "FIT"
+            assert "NO FACE RIGHT" in page.locator("#loupe-delta-bar").inner_text().upper()
+
+            # Archive #2 inside Loupe -> candidate list shrinks cleanly to #3 without stale index
+            page.keyboard.press("a")
+            page.wait_for_function(
+                "document.getElementById('loupe-right-name').textContent.includes('MIX_03_portrait_face.jpg')"
+            )
+            assert page.locator("#loupe-filmstrip .filmstrip-item").count() == 2
+
+            # Archive #3 (last candidate) -> group drops < 2 frames, Loupe auto-closes cleanly
+            page.keyboard.press("a")
+            page.wait_for_function("!document.getElementById('loupe-dialog').open")
+
+            # Remaining group is Group 2 (0-face burst): opens in FIT, pressing F shows toast and stays FIT
+            page.wait_for_selector("#burst-grid .card")
+            assert "ZERO_01.jpg" in page.locator("#burst-grid").inner_text()
+            page.keyboard.press("c")
+            page.wait_for_selector("#loupe-dialog[open]")
+            page.wait_for_function(
+                "document.getElementById('loupe-left-source').textContent === 'FULLSIZE' && "
+                "document.getElementById('loupe-right-source').textContent === 'FULLSIZE'"
+            )
+            assert page.locator("#loupe-face-snap").get_attribute("aria-pressed") == "false"
+            assert page.locator("#loupe-zoom-readout").inner_text() == "FIT"
+            assert "NO FACES" in page.locator("#loupe-delta-bar").inner_text().upper()
+            page.keyboard.press("f")
+            page.wait_for_timeout(120)
+            assert page.locator("#loupe-face-snap").get_attribute("aria-pressed") == "false"
+            assert "No face bounding boxes" in page.locator("#loupe-toast").inner_text()
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(120)
+            assert not page.locator("#loupe-dialog").is_visible()
+
+            browser.close()
+        assert not errors, f"Browser errors occurred: {errors}"
+
+    try:
+        err_box: list[BaseException] = []
+
+        def _runner() -> None:
+            try:
+                _drive_edges()
+            except BaseException as exc:  # noqa: BLE001
+                err_box.append(exc)
+
+        pw_thread = threading.Thread(target=_runner)
+        pw_thread.start()
+        pw_thread.join(timeout=45.0)
+        assert not pw_thread.is_alive(), "Playwright loupe edge test timed out"
         if err_box:
             raise err_box[0]
     finally:

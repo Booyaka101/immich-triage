@@ -484,13 +484,73 @@ async def test_v1_1_db_migration_adds_face_bbox_columns_idempotently(tmp_path: P
             );
             """
         )
+        await raw_conn.executescript(
+            """
+            CREATE TABLE burst_groups (
+                group_id TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                winner_asset_id TEXT NOT NULL,
+                member_count INTEGER NOT NULL,
+                dismissed INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE burst_members (
+                group_id TEXT NOT NULL REFERENCES burst_groups(group_id) ON DELETE CASCADE,
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                rank INTEGER NOT NULL,
+                composite_score REAL NOT NULL,
+                is_winner INTEGER NOT NULL,
+                is_user_override INTEGER NOT NULL DEFAULT 0,
+                reasons_json TEXT NOT NULL,
+                PRIMARY KEY (group_id, asset_id)
+            );
+            INSERT INTO assets (
+                id, updated_at, file_created_at, original_file_name, original_path,
+                width, height, file_size_bytes, exif_make, exif_model,
+                is_favorite, visibility, duplicate_id, checksum,
+                live_photo_video_id, stack_id, stack_primary_id, stack_asset_count,
+                raw_meta_json, last_scanned_at
+            ) VALUES
+                ('legacy-1', '2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z', 'old1.jpg', '/old1.jpg',
+                 1000, 800, 100000, 'Sony', 'A7', 0, 'timeline', NULL, NULL,
+                 NULL, NULL, NULL, NULL, '{"exifInfo":{"iso":"","fNumber":"bad","exposureTime":"  "}}', '2026-10-01T00:00:00Z'),
+                ('legacy-2', '2026-10-01T00:00:01Z', '2026-10-01T00:00:01Z', 'old2.jpg', '/old2.jpg',
+                 1000, 800, 100000, 'Sony', 'A7', 0, 'timeline', NULL, NULL,
+                 NULL, NULL, NULL, NULL, '{}', '2026-10-01T00:00:01Z');
+            INSERT INTO asset_scores (
+                asset_id, scored_at, model_key, sharpness_subject, sharpness_global,
+                face_count, eyes_open_score, blink_detected, ear_min, clip_quality_score,
+                luma_mean, dark_clip_ratio, bright_clip_ratio, exposure_flag,
+                meme_score, screenshot_score, receipt_score, document_score,
+                junk_score, junk_category, junk_reasons_json, composite_score,
+                clip_embedding, clip_probs_json, asset_updated_at
+            ) VALUES
+                ('legacy-1', '2026-10-01T00:00:00Z', 'test:v1', 150.0, 140.0, 1, 0.9, 0, 0.3, 0.85,
+                 128.0, 0.0, 0.0, 'ok', 0.01, 0.01, 0.01, 0.01, 0.0, NULL, '[]', 85.0, NULL, '{}', '2026-10-01T00:00:00Z'),
+                ('legacy-2', '2026-10-01T00:00:01Z', 'test:v1', 90.0, 80.0, 0, 0.5, 0, NULL, 0.7,
+                 128.0, 0.0, 0.0, 'ok', 0.01, 0.01, 0.01, 0.01, 0.0, NULL, '[]', 60.0, NULL, '{}', '2026-10-01T00:00:01Z');
+            INSERT INTO burst_groups (group_id, source, winner_asset_id, member_count, dismissed, created_at)
+            VALUES ('dup:legacy', 'immich_duplicate', 'legacy-1', 2, 0, '2026-10-01T00:00:02Z');
+            INSERT INTO burst_members (group_id, asset_id, rank, composite_score, is_winner, is_user_override, reasons_json)
+            VALUES
+                ('dup:legacy', 'legacy-1', 1, 85.0, 1, 0, '["KEEP #1"]'),
+                ('dup:legacy', 'legacy-2', 2, 60.0, 0, 0, '["Softer"]');
+            """
+        )
         await raw_conn.commit()
 
-    # Open twice to confirm ALTER TABLE migration is idempotent
+    # Open twice to confirm ALTER TABLE migration is idempotent and pre-existing rows yield face_bbox: None
     async with TriageDB(legacy_db_path) as db:
         cur = await db.conn.execute("PRAGMA table_info(asset_scores)")
         cols = {str(r["name"]) for r in await cur.fetchall()}
         assert {"face_x", "face_y", "face_w", "face_h"}.issubset(cols)
+        legacy_bursts = await db.list_burst_groups()
+        legacy_members = {m["asset_id"]: m for m in legacy_bursts["items"][0]["members"]}
+        assert legacy_members["legacy-1"]["face_bbox"] is None
+        assert legacy_members["legacy-2"]["face_bbox"] is None
+        assert legacy_members["legacy-1"]["exif_iso"] is None
+        assert legacy_members["legacy-1"]["exif_f_number"] is None
+        assert legacy_members["legacy-1"]["exif_exposure_time"] is None
 
     async with TriageDB(legacy_db_path) as db:
         a1 = ImmichAsset.from_api(make_immich_asset_dto("m-1", file_name="m1.jpg"))
@@ -567,3 +627,20 @@ async def test_v1_1_db_migration_adds_face_bbox_columns_idempotently(tmp_path: P
         members = {m["asset_id"]: m for m in bursts["items"][0]["members"]}
         assert members["m-1"]["face_bbox"] == {"x": 0.25, "y": 0.2, "w": 0.3, "h": 0.4}
         assert members["m-2"]["face_bbox"] is None
+
+
+def test_fullsize_cache_cap_resolution_guards_non_finite_and_config_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_dir = tmp_path / "cfg_cap"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "config.json").write_text('{"fullsize_cache_mb": 64}\n', encoding="utf-8")
+
+    monkeypatch.delenv("IMMICH_TRIAGE_FULLSIZE_CACHE_MB", raising=False)
+    s_cfg = resolve_settings(data_dir=cfg_dir)
+    assert s_cfg.fullsize_cache_max_bytes == 64 * 1024 * 1024
+
+    for bad_env in ("inf", "-inf", "nan", "not-a-number"):
+        monkeypatch.setenv("IMMICH_TRIAGE_FULLSIZE_CACHE_MB", bad_env)
+        s_bad = resolve_settings(data_dir=cfg_dir)
+        assert s_bad.fullsize_cache_max_bytes == 128 * 1024 * 1024

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -98,23 +99,25 @@ class TriageSettings:
     def config_path(self) -> Path:
         return self.data_dir / "config.json"
 
-    @property
-    def resolved_face_model_path(self) -> Path:
-        if self.face_model_path is not None:
-            return self.face_model_path
-        env_path = os.environ.get("IMMICH_FACE_MODEL_PATH")
+    def _resolve_model_path(self, explicit: Path | None, env_var: str, default_name: str) -> Path:
+        if explicit is not None:
+            return explicit
+        env_path = os.environ.get(env_var)
         if env_path:
             return Path(env_path).expanduser()
-        return self.models_dir / "face_landmarker.task"
+        return self.models_dir / default_name
+
+    @property
+    def resolved_face_model_path(self) -> Path:
+        return self._resolve_model_path(
+            self.face_model_path, "IMMICH_FACE_MODEL_PATH", "face_landmarker.task"
+        )
 
     @property
     def resolved_onnx_face_model_path(self) -> Path:
-        if self.onnx_face_model_path is not None:
-            return self.onnx_face_model_path
-        env_path = os.environ.get("IMMICH_ONNX_FACE_MODEL")
-        if env_path:
-            return Path(env_path).expanduser()
-        return self.models_dir / "face_detection_yunet_2026may.onnx"
+        return self._resolve_model_path(
+            self.onnx_face_model_path, "IMMICH_ONNX_FACE_MODEL", "face_detection_yunet_2026may.onnx"
+        )
 
     @property
     def model_key(self) -> str:
@@ -198,8 +201,20 @@ def resolve_settings(
     else:
         env_mb = os.environ.get("IMMICH_TRIAGE_FULLSIZE_CACHE_MB")
         if env_mb:
-            with contextlib.suppress(ValueError):
-                resolved_fullsize_cap = max(0, int(float(env_mb) * 1024 * 1024))
+            with contextlib.suppress(ValueError, OverflowError):
+                parsed_mb = float(env_mb)
+                if math.isfinite(parsed_mb):
+                    resolved_fullsize_cap = max(0, int(parsed_mb * 1024 * 1024))
+        elif isinstance(saved.get("fullsize_cache_mb"), (int, float)) and not isinstance(
+            saved.get("fullsize_cache_mb"), bool
+        ):
+            parsed_mb = float(saved["fullsize_cache_mb"])
+            if math.isfinite(parsed_mb):
+                resolved_fullsize_cap = max(0, int(parsed_mb * 1024 * 1024))
+        elif isinstance(saved.get("fullsize_cache_max_bytes"), int) and not isinstance(
+            saved.get("fullsize_cache_max_bytes"), bool
+        ):
+            resolved_fullsize_cap = max(0, int(saved["fullsize_cache_max_bytes"]))
 
     return TriageSettings(
         immich_url=(immich_url or os.environ.get("IMMICH_URL") or "").strip(),

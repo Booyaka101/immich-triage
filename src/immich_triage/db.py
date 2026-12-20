@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -11,7 +12,7 @@ from typing import Any
 import aiosqlite
 import numpy as np
 
-from immich_triage.client import ImmichAsset
+from immich_triage.client import ImmichAsset, _as_float, _as_int
 
 
 def utc_now_iso() -> str:
@@ -701,22 +702,18 @@ class TriageDB:
             fy = item.pop("face_y", None)
             fw = item.pop("face_w", None)
             fh = item.pop("face_h", None)
-            if (
-                fx is not None
-                and fy is not None
-                and fw is not None
-                and fh is not None
-                and float(fw) > 0.0
-                and float(fh) > 0.0
-            ):
-                item["face_bbox"] = {
-                    "x": float(fx),
-                    "y": float(fy),
-                    "w": float(fw),
-                    "h": float(fh),
-                }
-            else:
-                item["face_bbox"] = None
+            face_bbox: dict[str, float] | None = None
+            if fx is not None and fy is not None and fw is not None and fh is not None:
+                nfx, nfy, nfw, nfh = float(fx), float(fy), float(fw), float(fh)
+                if (
+                    all(math.isfinite(v) for v in (nfx, nfy, nfw, nfh))
+                    and 0.0 <= nfx <= 1.0
+                    and 0.0 <= nfy <= 1.0
+                    and 0.0 < nfw <= 1.0
+                    and 0.0 < nfh <= 1.0
+                ):
+                    face_bbox = {"x": nfx, "y": nfy, "w": nfw, "h": nfh}
+            item["face_bbox"] = face_bbox
 
             raw_meta_str = item.pop("raw_meta_json", None) or "{}"
             try:
@@ -726,10 +723,11 @@ class TriageDB:
             exif_info = raw_meta.get("exifInfo") if isinstance(raw_meta, dict) else None
             if not isinstance(exif_info, dict):
                 exif_info = {}
-            item["exif_exposure_time"] = exif_info.get("exposureTime")
-            item["exif_iso"] = exif_info.get("iso")
-            item["exif_f_number"] = exif_info.get("fNumber")
-            item["exif_focal_length"] = exif_info.get("focalLength")
+            raw_exp = exif_info.get("exposureTime")
+            item["exif_exposure_time"] = str(raw_exp).strip() or None if raw_exp is not None else None
+            item["exif_iso"] = _as_int(exif_info.get("iso"))
+            item["exif_f_number"] = _as_float(exif_info.get("fNumber"))
+            item["exif_focal_length"] = _as_float(exif_info.get("focalLength"))
             by_group[item["group_id"]].append(item)
 
         items: list[dict[str, Any]] = []

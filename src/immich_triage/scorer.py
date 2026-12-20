@@ -118,20 +118,28 @@ def normalize_primary_face_bbox(
         return None
     fw_img = float(width)
     fh_img = float(height)
+    img_cx = fw_img * 0.5
+    img_cy = fh_img * 0.5
     best_box: tuple[float, float, float, float] | None = None
-    best_area = 0.0
+    best_rank: tuple[float, float, float, float] | None = None
     for x1, y1, x2, y2 in face_boxes:
-        cx1 = max(0.0, min(fw_img, float(x1)))
-        cy1 = max(0.0, min(fh_img, float(y1)))
-        cx2 = max(0.0, min(fw_img, float(x2)))
-        cy2 = max(0.0, min(fh_img, float(y2)))
+        vals = (float(x1), float(y1), float(x2), float(y2))
+        if not all(math.isfinite(v) for v in vals):
+            continue
+        cx1 = max(0.0, min(fw_img, vals[0]))
+        cy1 = max(0.0, min(fh_img, vals[1]))
+        cx2 = max(0.0, min(fw_img, vals[2]))
+        cy2 = max(0.0, min(fh_img, vals[3]))
         bw = cx2 - cx1
         bh = cy2 - cy1
         if bw <= 0.0 or bh <= 0.0:
             continue
         area = bw * bh
-        if area > best_area:
-            best_area = area
+        # Deterministic tie-breaking: largest area, then closest to image center, then top-left.
+        dist_sq = ((cx1 + bw * 0.5) - img_cx) ** 2 + ((cy1 + bh * 0.5) - img_cy) ** 2
+        rank = (area, -dist_sq, -cx1, -cy1)
+        if best_rank is None or rank > best_rank:
+            best_rank = rank
             best_box = (cx1, cy1, bw, bh)
     if best_box is None:
         return None
