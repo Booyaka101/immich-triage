@@ -17,7 +17,7 @@
   <a href="https://pypi.org/project/immich-triage/"><img alt="PyPI" src="https://img.shields.io/pypi/v/immich-triage?label=PyPI&style=flat-square&labelColor=181816&color=c24d2c"></a>
   <img alt="Python" src="https://img.shields.io/badge/Python-3.11_%7C_3.12-5c5a54?style=flat-square&labelColor=181816&color=5c5a54">
   <img alt="Immich API" src="https://img.shields.io/badge/Immich_API-v2_%7C_v3.2%2B-5c5a54?style=flat-square&labelColor=181816&color=5c5a54">
-  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-MIT-5c5a54?style=flat-square&labelColor=181816&color=5c5a54"></a>
+  <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-5c5a54?style=flat-square&labelColor=181816"></a>
 </p>
 
 <p align="center">
@@ -295,7 +295,15 @@ Immich's built-in duplicate detector groups visually similar shots and defaults 
 <details>
 <summary><strong>Support, community, and license</strong></summary>
 
-`immich-triage` is free and MIT-licensed (see [LICENSE](LICENSE)). Releases are published on [PyPI](https://pypi.org/project/immich-triage/) and [GitHub Releases](https://github.com/Booyaka101/immich-triage/releases).
+Dual-licensed under GNU AGPL-3.0-or-later ([LICENSE](LICENSE)) and a Commercial License.
+
+Copyright (c) 2026 Christo Bosch (Booyaka101).
+
+Previously published MIT releases remain available under MIT. Changes on `main` and future releases are licensed under AGPL-3.0-or-later unless covered by a commercial license.
+
+For commercial licensing inquiries, contact `cbosch101@gmail.com`.
+
+Releases are published on [PyPI](https://pypi.org/project/immich-triage/) and [GitHub Releases](https://github.com/Booyaka101/immich-triage/releases).
 
 Follow the upstream request thread in [immich-app/immich Discussion #25050](https://github.com/immich-app/immich/discussions/25050). If this tool helps clean up your library, you can support maintenance on [GitHub Sponsors](https://github.com/sponsors/Booyaka101).
 

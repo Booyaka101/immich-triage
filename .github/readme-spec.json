@@ -2,7 +2,7 @@
   "title": "immich-triage",
   "repo_slug": "immich-triage",
   "category": "LOCAL CV / IMMICH",
-  "meta_right": "v1.3.0 · PYTHON / FASTAPI · MIT",
+  "meta_right": "v1.3.0 · PYTHON / FASTAPI · AGPL-3.0",
   "tagline": "Rank Immich bursts by sharpness and open eyes, and triage blurry, dark, and meme photos locally.",
   "schematic": "media",
   "status": "ok",
