@@ -7,7 +7,7 @@ name = "immich-triage"
 version = "1.3.0"
 description = "Local RTX 4090 companion web app and CLI for ranking Immich burst duplicates and triaging blurry, dark, and meme/screenshot photos via Immich REST API."
 readme = "README.md"
-license = "MIT"
+license = "AGPL-3.0-or-later"
 license-files = ["LICENSE"]
 authors = [
   { name = "Booyaka101", email = "cbosch101@gmail.com" },
