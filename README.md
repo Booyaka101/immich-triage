@@ -1,32 +1,59 @@
-# Immich Triage
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/banner-light.svg">
+  <img alt="immich-triage: Rank Immich bursts by sharpness and open eyes, and triage blurry, dark, and meme photos locally." src=".github/assets/banner-dark.svg" width="100%">
+</picture>
 
-Local companion web UI and CLI for Immich that ranks burst-duplicate photos by subject sharpness and open eyes, flags blurry, underexposed, meme, screenshot, and document images on a local GPU, and lets you stage or archive losers without touching original files or Immich's database.
+<p align="center">
+  <a href="#quick-start"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-1-light.svg"><img alt="Quickstart" src=".github/assets/btn-1-dark.svg" height="34"></picture></a>
+  &nbsp;&nbsp;
+  <a href="https://github.com/Booyaka101/immich-triage/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg"><img alt="Release v1.3.0" src=".github/assets/btn-2-dark.svg" height="34"></picture></a>
+  &nbsp;&nbsp;
+  <a href="https://pypi.org/project/immich-triage/"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg"><img alt="PyPI Package" src=".github/assets/btn-3-dark.svg" height="34"></picture></a>
+</p>
 
-Built in response to [immich-app/immich Discussion #25050](https://github.com/immich-app/immich/discussions/25050).
+<p align="center">
+  <a href="https://github.com/Booyaka101/immich-triage/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Booyaka101/immich-triage/ci.yml?branch=main&label=CI&style=flat-square&labelColor=181816&color=1f6f4a"></a>
+  <a href="https://pypi.org/project/immich-triage/"><img alt="PyPI" src="https://img.shields.io/pypi/v/immich-triage?label=PyPI&style=flat-square&labelColor=181816&color=c24d2c"></a>
+  <img alt="Python" src="https://img.shields.io/badge/Python-3.11_%7C_3.12-5c5a54?style=flat-square&labelColor=181816&color=5c5a54">
+  <img alt="Immich API" src="https://img.shields.io/badge/Immich_API-v2_%7C_v3.2%2B-5c5a54?style=flat-square&labelColor=181816&color=5c5a54">
+  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-MIT-5c5a54?style=flat-square&labelColor=181816&color=5c5a54"></a>
+</p>
 
-## The problem it solves
+<p align="center">
+  <a href="#quick-start">Quick Start</a>&nbsp;&middot;&nbsp;<a href="#pipeline">Pipeline</a>&nbsp;&middot;&nbsp;<a href="#shortcuts">Shortcuts</a>&nbsp;&middot;&nbsp;<a href="#telemetry">Telemetry</a>&nbsp;&middot;&nbsp;<a href="#reference">Reference</a>
+</p>
 
-Immich's built-in duplicate detector groups visually similar shots and defaults to picking the largest file or earliest EXIF entry. It does not check whether someone blinked, whether the subject is motion-blurred, or whether an entire burst is a set of WhatsApp forwards and phone screenshots. Cleaning those manually across thousands of timeline photos takes hours, and raw-file scripts risk desyncing Immich's database.
+Local companion web UI and CLI for Immich that ranks burst-duplicate photos by subject sharpness and open eyes, flags blurry, underexposed, meme, screenshot, and document images on a local GPU (or CPU), and lets you stage, stack, or archive losers without touching original files or Immich's database. Built in response to [immich-app/immich Discussion #25050](https://github.com/immich-app/immich/discussions/25050).
 
-`immich-triage` talks strictly to Immich's REST API over `X-Api-Key`, downloads only lightweight `preview` thumbnails (`size=preview`) with bounded async concurrency, scores them locally on your GPU (or CPU), caches results in SQLite by `updatedAt`, and only ever executes safe reversible actions (`Triage: Review` album staging, `visibility="archive"`, or Trash with `force=false` behind explicit confirmation).
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/burst_ranker.png" alt="Burst Ranker UI" width="100%"><br>
+      <sub><b>Burst Ranker</b>: rank duplicates, inspect winners, and stack with <code>KEEP #1</code> on top</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/junk_quarantine.png" alt="Junk Quarantine UI" width="100%"><br>
+      <sub><b>Junk Quarantine</b>: review blurry, underexposed, meme, screenshot, and receipt flags</sub>
+    </td>
+  </tr>
+</table>
 
-## Features
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/demo-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/demo-light.svg">
+  <img alt="immich-triage terminal replay" src=".github/assets/demo-dark.svg" width="100%">
+</picture>
 
-- **Photo-only incremental sync**: Queries `POST /api/search/metadata` with `type="IMAGE"` (supporting both v2 flat parameters and v3.2+ `filter`/`cursor` schemas) and `GET /api/duplicates`, skipping videos as well as `hidden`/`locked` assets. Unchanged assets (`updatedAt` + model key match) are cached in SQLite, while threshold or allowlist changes reclassify cached scores without re-downloading thumbnails.
-- **Subject-aware sharpness**: Uses MediaPipe FaceLandmarker bounding boxes (with ONNX Runtime YuNet and OpenCV Haar fallbacks, plus an 8x8 foreground top-quartile tile fallback when no faces appear) so shallow-DOF portrait or macro bokeh is not penalized as blurry.
-- **Blink detection**: Reads MediaPipe FaceLandmarker `eyeBlinkLeft` / `eyeBlinkRight` blendshapes and geometric Eye Aspect Ratio (EAR), or eye-patch gradient/cascade checks under the ONNX YuNet fallback, to push blinking frames below sharp open-eyed shots.
-- **Exposure and junk triage**: Flags near-black pocket frames and blown-out shots via luminance percentiles, and combines `open-clip-torch` zero-shot classification with missing camera EXIF (`exifInfo.make == null`), screen aspect ratios, and `-WA` / `Screenshot` path heuristics to score memes, screenshots, receipts, and documents. Supports `--allow-camera` and `--ignore-album` allowlists for EXIF-stripped exports.
-- **Burst Best-Shot Ranker & Native Immich Stacks**: Merges Immich duplicate groups with narrow-timestamp (`<= 10s`) CLIP similarity clusters, crowns `KEEP #1`, supports 1-click loser selection or `Keep All [X]` dismissal, and non-destructively stacks bursts via `POST /api/stacks` (`--stack-bursts` or UI `Stack group (KEEP #1 on top)`) with `KEEP #1` promoted to `primaryAssetId` and rollback via `immich-triage undo --action stack`.
-- **Live Photo & Existing-Stack Safety**: Parses `livePhotoVideoId` and `stack` metadata (`stack.id`, `stack.primaryAssetId`, `stackId`), preserves `type="IMAGE"` filtering, never feeds companion video IDs into `DELETE /api/assets`, surfaces companion warnings during mutations and in the Trash confirmation modal, and defaults to `--on-existing-stack skip` (or `--on-existing-stack merge` with child-orphan verification) so existing RAW+JPEG or multi-shot stacks are never split unexpectedly. Pass `--with-stacked` on `scan` when you also want Immich's hidden non-primary stack children returned by metadata search.
-- **Threshold calibration**: `immich-triage calibrate` sweeps thresholds against your existing Immich favorites/keeps vs archived/trashed photos in SQLite and can persist them to `data_dir/config.json`.
-- **Face-Snapping Synchronized Full-Res Loupe**: Open any burst in a full-viewport 50/50 darkroom comparison `<dialog>` with `Compare (C)`. The left pane pins `KEEP #1` while the right pane steps through candidates (`ArrowLeft`/`ArrowRight` or compact filmstrip), fetching on-demand full-resolution images (`GET /api/image/{id}?size=fullsize`) backed by a bounded 128 MB on-disk LRU cache (`data_dir/fullsize_cache`, with automatic cached preview fallback and `FULLSIZE`/`PREVIEW` badges). Auto-enabled `Face-Snap (F)` zooms each primary face to ~45% pane height using each frame's persisted `face_bbox` center while syncing relative user pan deltas across `Fit (0)`, `100%`, `200%`, `400%`, wheel zoom, and pointer drag, alongside a live sharpness/eyes/EXIF/file-size delta bar and instant `1` (promote), `A` (archive), and `D` (Trash confirm) hotkeys.
-- **Keyboard-driven FastAPI UI**: Review bursts and quarantined junk locally with `J`/`K` (next/prev), `C` (Side-by-Side Compare Loupe), `1-9` (set winner), `S` (select losers), `X` (keep all in burst or toggle junk), `Q` (stage into `Triage: Review`), `A` (archive via `PATCH /api/assets` with `PUT` fallback), `D` (trash via `DELETE /api/assets` with `force=false` after confirmation), and `Stack group (KEEP #1 on top)` (`POST /api/actions` with `action="stack"`), plus one-click `Undo Stack` / `Undo Archive` (`POST /api/undo`), with `LIVE PHOTO`, `STACK PRIMARY`, and `STACKED` badges.
+<br>
 
-![Burst Ranker UI](https://raw.githubusercontent.com/Booyaka101/immich-triage/main/docs/burst_ranker.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/divider-light.svg">
+  <img alt="" src=".github/assets/divider-dark.svg" width="100%">
+</picture>
 
-![Junk Quarantine UI](https://raw.githubusercontent.com/Booyaka101/immich-triage/main/docs/junk_quarantine.png)
-
-## Installation
+## Quick Start
 
 Python 3.11 or 3.12 is required. On Windows with an NVIDIA GPU, install CUDA PyTorch first so pip does not overwrite it with a CPU wheel:
 
@@ -43,8 +70,6 @@ cd immich-triage
 pip install -e .
 ```
 
-## Quickstart
-
 Set your Immich server URL and API key (needs `asset.read`, `asset.update`, `asset.view`, `duplicate.read`, `album.create`, `albumAsset.create`, `stack.read`, `stack.create`, `stack.delete`, and `asset.delete` if trashing):
 
 ```powershell
@@ -52,13 +77,104 @@ $env:IMMICH_URL = "http://localhost:2283"
 $env:IMMICH_API_KEY = "your-immich-api-key"
 ```
 
-Verify GPU, SQLite storage, face model, and Immich connectivity:
+Verify GPU, SQLite storage, face models, and Immich connectivity, then run a dry-run scan before writing anything to Immich:
 
 ```bash
 immich-triage doctor
+immich-triage scan --stack-bursts --dry-run
 ```
 
-Example output:
+Apply safe, reversible actions or launch the keyboard-driven review UI:
+
+```bash
+# Create non-destructive Immich Stacks with KEEP #1 promoted to primaryAssetId
+immich-triage scan --stack-bursts
+
+# Stage losers and flagged junk into the "Triage: Review" album
+immich-triage scan --stage-album
+
+# Launch the FastAPI review UI and open it in your browser
+immich-triage serve --open
+
+# Check cached DB counts offline, calibrate thresholds, or undo the last live batch
+immich-triage status
+immich-triage calibrate --save
+immich-triage undo --action stack
+```
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/divider-light.svg">
+  <img alt="" src=".github/assets/divider-dark.svg" width="100%">
+</picture>
+
+## Pipeline
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/pipeline-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/pipeline-light.svg">
+  <img alt="immich-triage architecture pipeline" src=".github/assets/pipeline-dark.svg" width="100%">
+</picture>
+
+- **REST-only incremental sync**: Calls `POST /api/search/metadata` (`type="IMAGE"`, supporting both Immich v2 flat params and v3.2+ `filter`/`cursor`) and `GET /api/duplicates`, skipping videos and `hidden`/`locked` assets while caching scores in SQLite by `updatedAt`.
+- **Subject-aware sharpness & blink QA**: Ranks faces using MediaPipe `FaceLandmarker` (with ONNX Runtime YuNet and OpenCV Haar fallbacks plus an 8x8 foreground top-quartile tile fallback when no faces appear), aligned on a 5-point `FaceLandmarkQA` contract with worst-person eyes-open burst ranking so one blinked subject cannot outrank an open-eyed frame.
+- **Tier-2 full-res tiebreaker & exposure/junk triage**: Fetches `size=fullsize` only for the top 2 frames of close-tie bursts (`score_gap < 8.0`, configurable via `--tier2-score-gap`) for Tenengrad/PSF ROI tiebreaking, and combines `open-clip-torch` zero-shot scores with luminance percentiles, missing camera EXIF (`exifInfo.make == null`), screen aspect ratios, and `-WA` / `Screenshot` heuristics.
+- **Safe bursts, Live Photos & opt-in composites**: Merges Immich duplicates with narrow-timestamp (`<= 10s`) CLIP clusters, preserves `livePhotoVideoId` companion videos untouched, defaults to `--on-existing-stack skip`, supports `immich-triage undo --action stack|archive|all`, and offers an opt-in local Poisson-blended best-eyes composite (`--best-eyes-composite`, saved to `data_dir/composites/`).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/divider-light.svg">
+  <img alt="" src=".github/assets/divider-dark.svg" width="100%">
+</picture>
+
+## Shortcuts
+
+The local FastAPI web UI (`immich-triage serve --open`) is built for rapid keyboard triage across both the queue views and the full-viewport 50/50 Side-by-Side Compare Loupe.
+
+| Key | Context | Action |
+| :--- | :--- | :--- |
+| <kbd>J</kbd> / <kbd>K</kbd> | Queue / Burst Ranker | Next / previous burst or photo card |
+| <kbd>C</kbd> | Burst Ranker / Loupe | Open or close the Side-by-Side Compare Loupe |
+| <kbd>1</kbd>-<kbd>9</kbd> | Burst Ranker | Promote frame as `KEEP #1` winner |
+| <kbd>S</kbd> | Burst Ranker | Select losers in the active burst |
+| <kbd>X</kbd> | Burst Ranker / Junk | Keep all frames in burst or toggle junk disposition |
+| <kbd>Q</kbd> | Queue / Burst Ranker | Stage selected items into `Triage: Review` album |
+| <kbd>A</kbd> | Queue / Loupe | Archive via `PATCH /api/assets` (`PUT` fallback) |
+| <kbd>D</kbd> | Queue / Loupe | Trash via `DELETE /api/assets` (`force=false` after confirmation) |
+| <kbd>ArrowLeft</kbd> / <kbd>ArrowRight</kbd> | Compare Loupe | Step through candidate frames against pinned `KEEP #1` |
+| <kbd>F</kbd> | Compare Loupe | Toggle auto-enabled Face-Snap (~45% pane height zoom) |
+| <kbd>0</kbd> | Compare Loupe | Reset zoom to Fit (also supports `100%`, `200%`, `400%`, wheel, drag) |
+| <kbd>1</kbd> | Compare Loupe | Promote the right-pane candidate to `KEEP #1` |
+| <kbd>Esc</kbd> | Compare Loupe | Close Loupe and preserve scroll position |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/divider-light.svg">
+  <img alt="" src=".github/assets/divider-dark.svg" width="100%">
+</picture>
+
+## Telemetry
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/metrics-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/metrics-light.svg">
+  <img alt="immich-triage measured telemetry" src=".github/assets/metrics-dark.svg" width="100%">
+</picture>
+
+Measured from the 14-image + 1-Live-Photo-video test library dry run below: a 2-photo bokeh flower Live Photo burst, a 4-photo portrait burst, an existing RAW+JPEG stack overlapping a burst frame, WhatsApp memes, a mobile screenshot, a grocery receipt, and a black pocket shot.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/divider-light.svg">
+  <img alt="" src=".github/assets/divider-dark.svg" width="100%">
+</picture>
+
+## Reference
+
+<details>
+<summary><strong>Full doctor and 14-image dry-run scan outputs</strong></summary>
+
+Example `immich-triage doctor` output (captured on 1.2.1):
 
 ```text
 immich-triage 1.2.1 | Python 3.11.9
@@ -69,13 +185,7 @@ ONNX Fallb: OK (ort 1.28.0, CPU, model ready)
 Immich API: OK | version=3.4.2 | user=owner@immich.local | duplicate_groups=2
 ```
 
-Run a dry-run scan with burst stacking preview first (reads metadata and preview thumbnails, scores locally, writes zero changes to Immich):
-
-```bash
-immich-triage scan --stack-bursts --dry-run
-```
-
-Example output on a 14-image + 1-Live-Photo-video test library (including a 2-photo bokeh flower Live Photo burst, a 4-photo portrait burst, an existing RAW+JPEG stack overlapping a burst frame, WhatsApp memes, a mobile screenshot, a grocery receipt, and a black pocket shot):
+Example `immich-triage scan --stack-bursts --dry-run` output on the 14-image + 1-Live-Photo-video test library:
 
 ```text
 Immich Triage Scan Complete [DRY RUN] | images=14 | newly_scored=14 | cached=0
@@ -108,50 +218,16 @@ Flagged Junk / Low-Quality Photos:
   [BLURRY      ] DSC_8003_soft.jpg (score=0.92) - Low subject sharpness (6.7), CLIP quality 0.11
 ```
 
-Create non-destructive Immich Stacks for clean bursts with `KEEP #1` promoted to `primaryAssetId` (pass `--on-existing-stack merge` only when you want overlapping existing stacks merged instead of skipped):
+</details>
 
-```bash
-immich-triage scan --stack-bursts
-```
-
-Stage losers and flagged junk into an Immich album named `Triage: Review` without hiding anything from the timeline:
-
-```bash
-immich-triage scan --stage-album
-```
-
-Or launch the keyboard-driven review UI:
-
-```bash
-immich-triage serve --open
-```
-
-Inspect cached database counts offline at any time:
-
-```bash
-immich-triage status
-```
-
-Tune thresholds from your existing Immich favorites/keeps vs archived/trashed photos (pass `--save` to persist to `data_dir/config.json`):
-
-```bash
-immich-triage calibrate --save
-```
-
-Undo the most recent live archive or stack batch (or specify `--action stack`, `--action archive`, or `--action all`):
-
-```bash
-immich-triage undo
-immich-triage undo --action stack
-```
-
-## Configuration
+<details>
+<summary><strong>Configuration, CLI flags, and environment variables</strong></summary>
 
 All options work via CLI flags, environment variables, or `data_dir/config.json`:
 
 - `IMMICH_URL` / `--url`: Base URL of your Immich server (e.g. `http://localhost:2283`).
 - `IMMICH_API_KEY` / `--api-key`: Immich API key sent via `X-Api-Key`.
-- `IMMICH_TRIAGE_DATA_DIR` / `--data-dir`: Local folder for `triage.db`, `config.json`, cached thumbnails, on-demand `fullsize_cache`, and face models (default `%LOCALAPPDATA%/ImmichTriage` on Windows, `~/.local/share/ImmichTriage` on Linux/macOS).
+- `IMMICH_TRIAGE_DATA_DIR` / `--data-dir`: Local folder for `triage.db`, `config.json`, cached thumbnails, on-demand `fullsize_cache`, `composites`, and face models (default `%LOCALAPPDATA%/ImmichTriage` on Windows, `~/.local/share/ImmichTriage` on Linux/macOS).
 - `IMMICH_TRIAGE_FULLSIZE_CACHE_MB`: Maximum size in MiB for the on-demand `fullsize_cache` LRU directory used by the Compare Loupe (default `128`).
 - `IMMICH_TRIAGE_CLIP_MODEL` / `IMMICH_TRIAGE_CLIP_PRETRAINED`: OpenCLIP model and checkpoint (default `ViT-B-32` / `laion2b_s34b_b79k`).
 - `IMMICH_TRIAGE_DEVICE` / `--device`: `auto`, `cuda`, or `cpu`.
@@ -161,9 +237,15 @@ All options work via CLI flags, environment variables, or `data_dir/config.json`
 - `IMMICH_TRIAGE_FACE_BACKEND` / `--face-backend`: `auto` (MediaPipe -> ONNX YuNet -> OpenCV Haar), `mediapipe`, `onnx`, or `haar`.
 - `IMMICH_TRIAGE_ALLOW_CAMERAS` / `--allow-camera`: Comma-separated env or repeatable CLI flag for camera make/model patterns exempt from meme/screenshot/document flags.
 - `IMMICH_TRIAGE_IGNORE_ALBUMS` / `--ignore-album`: Comma-separated env or repeatable CLI flag for Immich album names exempt from junk flagging.
-- Threshold and stacking flags on `scan`: `--burst-window` (`10.0`), `--burst-clip-threshold` (`0.78`), `--meme-threshold` (`0.80`), `--junk-threshold` (`0.72`), `--blur-threshold` (`0.42`), `--batch-size` (`32`), `--concurrency` (`12`), `--stack-bursts`, `--on-existing-stack` (`skip` or `merge`, mutually guarded against `--archive-losers`), `--with-stacked` (include non-primary stacked children in `POST /api/search/metadata`).
+- `IMMICH_TRIAGE_MEME_THRESHOLD` / `--meme-threshold` (`0.80`), `IMMICH_TRIAGE_JUNK_THRESHOLD` / `--junk-threshold` (`0.72`), `IMMICH_TRIAGE_BLUR_THRESHOLD` / `--blur-threshold` (`0.42`): Classification thresholds (also tunable with `immich-triage calibrate --save`).
+- `IMMICH_TRIAGE_TIER2_SCORE_GAP` / `--tier2-score-gap` (`8.0`): Invoke the Tier-2 full-res ROI focus tiebreaker only when a burst's top-2 score gap is strictly below this threshold.
+- `IMMICH_TRIAGE_BEST_EYES_COMPOSITE` / `--best-eyes-composite`: Opt-in local Poisson-blended best-eyes composite when a burst winner has a blink fixable from another frame (disabled by default).
+- Additional `scan` flags: `--burst-window` (`10.0`), `--burst-clip-threshold` (`0.78`), `--batch-size` (`32`), `--concurrency` (`12`), `--stack-bursts`, `--on-existing-stack` (`skip` or `merge`, mutually guarded against `--archive-losers`), `--with-stacked` (include non-primary stacked children in `POST /api/search/metadata`), `--include-archived`, `--limit`, `--rescan`, `--album-name`, `--json`.
 
-## Docker
+</details>
+
+<details>
+<summary><strong>Docker usage</strong></summary>
 
 ```bash
 docker build -t immich-triage .
@@ -174,19 +256,47 @@ docker run --rm -p 8765:8765 \
   immich-triage serve --host 0.0.0.0 --port 8765
 ```
 
-## Limitations
+</details>
 
-- Automated scoring operates on Immich `preview` thumbnails rather than full RAW/original files, so subtle micro-focus differences at 100% sensor zoom may not appear in initial ranking scores; press `C` in Burst Ranker to inspect frames side-by-side at full resolution (`size=fullsize`) with Face-Snap before deciding.
+<details>
+<summary><strong>Detailed features, Immich API safety, and limitations</strong></summary>
+
+**The problem it solves**
+
+Immich's built-in duplicate detector groups visually similar shots and defaults to picking the largest file or earliest EXIF entry. It does not check whether someone blinked, whether the subject is motion-blurred, or whether an entire burst is a set of WhatsApp forwards and phone screenshots. Cleaning those manually across thousands of timeline photos takes hours, and raw-file scripts risk desyncing Immich's database.
+
+`immich-triage` talks strictly to Immich's REST API over `X-Api-Key`, downloads only lightweight `preview` thumbnails (`size=preview`) with bounded async concurrency, scores them locally on your GPU (or CPU), caches results in SQLite by `updatedAt`, and only ever executes safe reversible actions (`Triage: Review` album staging, `visibility="archive"`, or Trash with `force=false` behind explicit confirmation).
+
+**Full feature list**
+
+- **Photo-only incremental sync**: Queries `POST /api/search/metadata` with `type="IMAGE"` (supporting both v2 flat parameters and v3.2+ `filter`/`cursor` schemas) and `GET /api/duplicates`, skipping videos as well as `hidden`/`locked` assets. Unchanged assets (`updatedAt` + model key match) are cached in SQLite, while threshold or allowlist changes reclassify cached scores without re-downloading thumbnails.
+- **Subject-aware sharpness**: Uses MediaPipe FaceLandmarker bounding boxes (with ONNX Runtime YuNet and OpenCV Haar fallbacks, plus an 8x8 foreground top-quartile tile fallback when no faces appear) so shallow-DOF portrait or macro bokeh is not penalized as blurry.
+- **Blink detection & worst-person ranking**: Reads MediaPipe FaceLandmarker `eyeBlinkLeft` / `eyeBlinkRight` blendshapes and geometric Eye Aspect Ratio (EAR), or eye-patch gradient/cascade checks under the ONNX YuNet fallback, aligned on sorted per-person `FaceLandmarkQA` (`asset_scores.face_qa_json`). Multi-person bursts rank by worst-person eyes-open and blink status and penalize missing faces.
+- **Tier-2 full-res ROI focus tiebreaker**: Strictly gated by `score_gap < 8.0` (`--tier2-score-gap`) so `size=fullsize` images are fetched only for the top 2 frames of close-tie bursts (never non-bursts, clear winners, or ranks #3+). Computes Tenengrad gradient energy and contrast-invariant Gaussian re-blur PSF sharpness on eye/face/salient ROIs and stores diagnostics in `burst_groups.tiebreaker_json`.
+- **Opt-in Poisson best-eyes composite**: Disabled by default (`--best-eyes-composite`). Aligns open donor eyes onto the best base frame via a bounded 2D similarity transform and blends each eye locally with `cv2.seamlessClone` (pure-NumPy red-black SOR Poisson fallback), saving outputs under `data_dir/composites/`.
+- **Exposure and junk triage**: Flags near-black pocket frames and blown-out shots via luminance percentiles, and combines `open-clip-torch` zero-shot classification with missing camera EXIF (`exifInfo.make == null`), screen aspect ratios, and `-WA` / `Screenshot` path heuristics to score memes, screenshots, receipts, and documents. Supports `--allow-camera` and `--ignore-album` allowlists for EXIF-stripped exports.
+- **Burst Best-Shot Ranker & Native Immich Stacks**: Merges Immich duplicate groups with narrow-timestamp (`<= 10s`) CLIP similarity clusters, crowns `KEEP #1`, supports 1-click loser selection or `Keep All [X]` dismissal, and non-destructively stacks bursts via `POST /api/stacks` (`--stack-bursts` or UI `Stack group (KEEP #1 on top)`) with `KEEP #1` promoted to `primaryAssetId` and rollback via `immich-triage undo --action stack`.
+- **Live Photo & Existing-Stack Safety**: Parses `livePhotoVideoId` and `stack` metadata (`stack.id`, `stack.primaryAssetId`, `stackId`), preserves `type="IMAGE"` filtering, never feeds companion video IDs into `DELETE /api/assets`, surfaces companion warnings during mutations and in the Trash confirmation modal, and defaults to `--on-existing-stack skip` (or `--on-existing-stack merge` with child-orphan verification). Pass `--with-stacked` on `scan` to also return hidden non-primary stack children from metadata search.
+- **Threshold calibration**: `immich-triage calibrate` sweeps thresholds against your existing Immich favorites/keeps vs archived/trashed photos in SQLite and can persist them to `data_dir/config.json`.
+- **Face-Snapping Synchronized Full-Res Loupe**: Open any burst in a full-viewport 50/50 darkroom comparison `<dialog>` with `Compare (C)`. The left pane pins `KEEP #1` while the right pane steps through candidates (`ArrowLeft`/`ArrowRight` or compact filmstrip), fetching on-demand full-resolution images (`GET /api/image/{id}?size=fullsize`) backed by a bounded 128 MB on-disk LRU cache (`data_dir/fullsize_cache`, with automatic cached preview fallback and `FULLSIZE`/`PREVIEW` badges). Auto-enabled `Face-Snap (F)` zooms each primary face to ~45% pane height using each frame's persisted `face_bbox` center while syncing relative user pan deltas across `Fit (0)`, `100%`, `200%`, `400%`, wheel zoom, and pointer drag, alongside a live sharpness/eyes/EXIF/file-size delta bar.
+- **Keyboard-driven FastAPI UI**: Review bursts and quarantined junk locally with `LIVE PHOTO`, `STACK PRIMARY`, and `STACKED` badges, `Stack group (KEEP #1 on top)` (`POST /api/actions` with `action="stack"`), and one-click `Undo Stack` / `Undo Archive` (`POST /api/undo`).
+
+**Limitations**
+
+- Automated scoring operates on Immich `preview` thumbnails rather than full RAW/original files, so subtle micro-focus differences at 100% sensor zoom may not appear in initial ranking scores; press `C` in Burst Ranker to inspect frames side-by-side at full resolution (`size=fullsize`) with Face-Snap before deciding (close-tie bursts with `score_gap < 8.0` also run the Tier-2 full-res ROI tiebreaker automatically).
 - Zero-shot OpenCLIP thresholds are calibrated against mixed real photos and synthetic fixtures. Libraries heavy in downloaded camera photos without EXIF or text-heavy street scenes should run `immich-triage calibrate --save` or set `--allow-camera` / `--ignore-album`.
 - MediaPipe `FaceLandmarker` downloads `face_landmarker.task` (~3.8 MB) on first scan if not already present. When unavailable, `immich-triage` falls back to ONNX Runtime YuNet (`face_detection_yunet_2026may.onnx`, ~230 KB, CUDA or CPU execution provider) with eye-patch openness estimation, and then to CPU OpenCV Haar face boxes if offline without cached models.
 - Request and response DTOs were verified against the Immich OpenAPI specification (`POST /api/stacks`, `GET /api/stacks/{id}`, `DELETE /api/stacks`, `DELETE /api/stacks/{id}`, `AssetResponseDto.livePhotoVideoId`, and `AssetStackResponseDto`), while end-to-end `1.1.0` execution ran against a local HTTP mock Immich server without modifying a live personal Immich library.
 - Immich's `POST /api/stacks` requires at least 2 asset IDs, promotes `assetIds[0]` to `primaryAssetId`, automatically merges existing stacks only when their `primaryAssetId` is included, and removes non-primary child assets from prior stacks if moved individually. To prevent child orphaning, `--on-existing-stack skip` leaves overlapping stacks untouched and `--on-existing-stack merge` resolves full stack membership via `GET /api/stacks/{id}` before calling `POST /api/stacks`, skipping if members cannot be verified.
 - Live Photo companion video IDs (`livePhotoVideoId`) are recorded for warnings and never passed to `DELETE /api/assets` (`trash_assets`) or stacked as standalone frames, so trashing or archiving a Live Photo still image in `immich-triage` leaves Immich's paired video component untouched unless managed inside Immich itself.
 
-## Support
+</details>
 
-`immich-triage` is free and MIT-licensed. If it helps clean up your library, you can support maintenance on [GitHub Sponsors](https://github.com/sponsors/Booyaka101).
+<details>
+<summary><strong>Support, community, and license</strong></summary>
 
-## First distribution step
+`immich-triage` is free and MIT-licensed (see [LICENSE](LICENSE)). Releases are published on [PyPI](https://pypi.org/project/immich-triage/) and [GitHub Releases](https://github.com/Booyaka101/immich-triage/releases).
 
-Publish `immich-triage` 1.2.1 to PyPI and share the `immich-triage scan --stack-bursts --dry-run` and Side-by-Side Full-Res Loupe workflow in [immich-app/immich Discussion #25050](https://github.com/immich-app/immich/discussions/25050), where users are already asking for a safe blurry/dark/screenshot cleanup tool.
+Follow the upstream request thread in [immich-app/immich Discussion #25050](https://github.com/immich-app/immich/discussions/25050). If this tool helps clean up your library, you can support maintenance on [GitHub Sponsors](https://github.com/sponsors/Booyaka101).
+
+</details>
