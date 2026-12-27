@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import numpy as np
@@ -41,11 +41,11 @@ def filename_stem_key(file_name: str | None) -> str | None:
 
 
 def _normalized_parent_dir(original_path: str | None) -> str:
-    raw = (original_path or "").strip()
+    raw = (original_path or "").strip().replace("\\", "/")
     if not raw:
         return ""
-    parent = str(Path(raw).parent).strip().lower()
-    if parent in ("", ".", "/", "\\"):
+    parent = str(PurePosixPath(raw).parent).strip().lower()
+    if parent in ("", ".", "/"):
         return ""
     return parent
 

@@ -538,8 +538,12 @@ class ImmichClient:
             next_page = _as_int(raw_next_page) if raw_next_page not in (None, "") else None
 
             # If a legacy server silently ignored unknown `filter` instead of 400ing and returned
-            # offset-based `nextPage` on page 1, discard the unfiltered items and re-run page 1 flat.
-            if use_filter_schema and cursor is None and page == 1 and next_page is not None and not next_cursor:
+            # legacy offset pagination (`nextPage` without `nextCursor`, even on a single page
+            # where `nextPage` is null), discard the unfiltered items and re-run page 1 flat.
+            is_legacy_shape = (next_page is not None and not next_cursor) or (
+                "nextPage" in assets_block and "nextCursor" not in assets_block
+            )
+            if use_filter_schema and cursor is None and page == 1 and is_legacy_shape:
                 self._search_schema_mode = "legacy_flat"
                 use_filter_schema = False
                 page = 1

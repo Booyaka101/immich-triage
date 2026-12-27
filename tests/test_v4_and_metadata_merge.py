@@ -1183,7 +1183,8 @@ async def test_ui_merge_preview_badges_and_undo_history_drawer_selective_rollbac
             # Click "Undo archive" on the item containing the metadata merge box (the older burst batch)
             older_item = page.locator("#history-list .history-item", has=page.locator(".history-merge-box"))
             older_item.get_by_role("button", name="Undo archive").click()
-            page.wait_for_timeout(400)
+            page.wait_for_selector("#history-toast:not([hidden])")
+            assert "rolled back archive batch" in page.locator("#history-toast").inner_text()
             page.click("#btn-history-close")
             page.wait_for_timeout(150)
             assert not page.locator("#history-dialog").is_visible()
@@ -1333,6 +1334,48 @@ async def test_legacy_server_stripping_filter_reissues_flat_page1_and_handles_em
         assert calls[1].get("page") == 1 and "filter" not in calls[1]
         assert calls[2].get("page") == 2
 
+    # Single-page legacy server (nextPage: None, NO nextCursor key) must ALSO discard stripped filter page 1
+    single_calls: list[dict[str, Any]] = []
+
+    def _single_page_legacy(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        single_calls.append(body)
+        if "filter" in body:
+            return httpx.Response(
+                200,
+                json={
+                    "assets": {
+                        "count": 2,
+                        "items": [
+                            make_immich_asset_dto("leak-1", file_name="l1.jpg"),
+                            make_immich_asset_dto("leak-2", file_name="l2.jpg"),
+                        ],
+                        "nextPage": None,
+                    }
+                },
+            )
+        assert body.get("albumIds") == ["alb-only"]
+        return httpx.Response(
+            200,
+            json={
+                "assets": {
+                    "count": 1,
+                    "items": [make_immich_asset_dto("alb-single-1", file_name="ok.jpg")],
+                    "nextPage": None,
+                }
+            },
+        )
+
+    async with ImmichClient(
+        "http://v2-single.local", "k", transport=httpx.MockTransport(_single_page_legacy), max_retries=0
+    ) as client:
+        single_ids = await client.list_album_asset_ids("alb-only")
+        assert single_ids == {"alb-single-1"}
+        assert client.search_schema_mode == "legacy_flat"
+        assert len(single_calls) == 2
+        assert "filter" in single_calls[0]
+        assert single_calls[1].get("page") == 1 and "filter" not in single_calls[1]
+
 
 @pytest.mark.asyncio
 async def test_history_large_batch_no_truncation_rearchive_guard_and_stack_selective_undo(
@@ -1462,10 +1505,10 @@ def test_raw_jpeg_missing_timestamp_no_false_pair_and_tier2_preference_guard() -
     ]
     assert cluster_and_rank_bursts(no_ts_empty, [], pair_raw_jpeg=True) == []
 
-    # Same stem, missing timestamps, matching non-empty directory -> pairs
+    # Same stem, missing timestamps, matching non-empty directory (including Windows vs POSIX separators) -> pairs
     same_dir = [
-        {**base, "id": "raw-2", "original_file_name": "IMG_0002.DNG", "original_path": "/DCIM/101/IMG_0002.DNG"},
-        {**base, "id": "jpg-2", "original_file_name": "IMG_0002.JPG", "original_path": "/DCIM/101/IMG_0002.JPG"},
+        {**base, "id": "raw-2", "original_file_name": "IMG_0002.DNG", "original_path": r"C:\DCIM\101\IMG_0002.DNG"},
+        {**base, "id": "jpg-2", "original_file_name": "IMG_0002.JPG", "original_path": "C:/DCIM/101/IMG_0002.JPG"},
     ]
     assert len(cluster_and_rank_bursts(same_dir, [], pair_raw_jpeg=True)) == 1
 
@@ -1566,5 +1609,17 @@ async def test_winner_live_read_failure_blocks_non_additive_overwrite_and_previe
         assert res_default.status_code == 200
         assert res_default.json()["preserve_metadata"] is False
         assert mock_state.assets[0]["isFavorite"] is False
+
+        # 5. Merge preview returns empty plan when burst is dismissed or winner is not on timeline
+        client.post("/api/actions", json={"asset_ids": [los_id], "action": "restore"})
+        client.post("/api/bursts/dup:live-fail/dismiss", json={"dismissed": True})
+        prev_dismissed = client.get("/api/bursts/dup:live-fail/merge-preview").json()
+        assert prev_dismissed["plan"]["has_changes"] is False
+        assert prev_dismissed["per_loser"] == {}
+        client.post("/api/bursts/dup:live-fail/dismiss", json={"dismissed": False})
+        client.post("/api/actions", json={"asset_ids": [win_id], "action": "archive"})
+        prev_archived_winner = client.get("/api/bursts/dup:live-fail/merge-preview").json()
+        assert prev_archived_winner["plan"]["has_changes"] is False
+        assert prev_archived_winner["per_loser"] == {}
     await mock_client.close()
 

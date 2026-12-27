@@ -1101,13 +1101,27 @@ class TriageDB:
         """Return winner and ordered active loser IDs for one burst group."""
         grp_row = await (
             await self.conn.execute(
-                "SELECT group_id, winner_asset_id FROM burst_groups WHERE group_id = ?",
+                """
+                SELECT g.group_id, g.winner_asset_id, g.dismissed, w.visibility AS winner_visibility
+                FROM burst_groups g
+                LEFT JOIN assets w ON w.id = g.winner_asset_id
+                WHERE g.group_id = ?
+                """,
                 (group_id,),
             )
         ).fetchone()
         if grp_row is None:
             return None
         winner_id = str(grp_row["winner_asset_id"] or "").strip()
+        winner_vis = grp_row["winner_visibility"]
+        # Match find_burst_winners_for_losers: dismissed bursts or non-timeline winners never merge.
+        if bool(grp_row["dismissed"]) or (winner_vis is not None and str(winner_vis) != "timeline"):
+            return {
+                "group_id": str(grp_row["group_id"]),
+                "winner_asset_id": winner_id,
+                "loser_asset_ids": [],
+                "loser_ranks": {},
+            }
         cur = await self.conn.execute(
             """
             SELECT m.asset_id, m.rank, m.is_winner, a.visibility
