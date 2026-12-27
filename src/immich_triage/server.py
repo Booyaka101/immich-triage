@@ -48,7 +48,7 @@ class ActionRequest(BaseModel):
     album_name: str | None = None
     confirm_trash: bool = False
     on_existing_stack: str = "merge"
-    preserve_metadata: bool = True
+    preserve_metadata: bool | None = None
 
 
 class ScanRequest(BaseModel):
@@ -320,6 +320,7 @@ def create_app(
         data["dry_run"] = bool(app.state.dry_run)
         data["review_album_name"] = settings.review_album_name
         data["immich_configured"] = app.state.client is not None
+        data["preserve_metadata"] = bool(settings.preserve_metadata)
         return data
 
     @app.get("/api/bursts")
@@ -405,6 +406,11 @@ def create_app(
         client: ImmichClient | None = app.state.client
         effective_dry_run = bool(app.state.dry_run)
         album_name = body.album_name or settings.review_album_name
+        effective_preserve = (
+            settings.preserve_metadata
+            if body.preserve_metadata is None
+            else bool(body.preserve_metadata)
+        )
         async with _translate_immich_errors():
             return await execute_triage_action(
                 db,
@@ -415,7 +421,7 @@ def create_app(
                 dry_run=effective_dry_run,
                 confirm_trash=body.confirm_trash,
                 on_existing_stack=body.on_existing_stack,
-                preserve_metadata=body.preserve_metadata,
+                preserve_metadata=effective_preserve,
             )
 
     @app.post("/api/undo")

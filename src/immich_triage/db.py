@@ -219,6 +219,17 @@ _ACTIVE_BURST_FILTER_SQL = (
 )
 
 
+_LATEST_LIVE_ARCHIVE_CLAUSE = (
+    "NOT EXISTS ("
+    "SELECT 1 FROM triage_actions t2 "
+    "WHERE t2.asset_id = t.asset_id "
+    "AND t2.dry_run = 0 "
+    "AND t2.action IN ('restore', 'archive', 'trash') "
+    "AND t2.id > t.id"
+    ")"
+)
+
+
 class TriageDB:
     """Async SQLite repository backing incremental scans and interactive triage."""
 
@@ -1135,13 +1146,14 @@ class TriageDB:
         else:
             row = await (
                 await self.conn.execute(
-                    """
+                    f"""
                     SELECT t.executed_at
                     FROM triage_actions t
                     JOIN assets a ON a.id = t.asset_id
                     WHERE t.action = 'archive'
                       AND t.dry_run = 0
                       AND a.visibility = 'archive'
+                      AND {_LATEST_LIVE_ARCHIVE_CLAUSE}
                     ORDER BY t.executed_at DESC, t.id DESC
                     LIMIT 1
                     """
@@ -1151,7 +1163,7 @@ class TriageDB:
                 return None
             batch_ts = str(row["executed_at"])
         cur = await self.conn.execute(
-            """
+            f"""
             SELECT DISTINCT t.asset_id
             FROM triage_actions t
             JOIN assets a ON a.id = t.asset_id
@@ -1159,6 +1171,7 @@ class TriageDB:
               AND t.dry_run = 0
               AND t.executed_at = ?
               AND a.visibility = 'archive'
+              AND {_LATEST_LIVE_ARCHIVE_CLAUSE}
             ORDER BY t.id ASC
             """,
             (batch_ts,),
@@ -1270,23 +1283,36 @@ class TriageDB:
         """List recent triage_actions batches with metadata-merge audit details and rollback status."""
         undone_after, _stack_rows = await self._compute_undone_stack_watermarks()
         cur = await self.conn.execute(
-            """
+            f"""
+            WITH recent_batches AS (
+                SELECT executed_at, action, dry_run, MAX(id) AS max_id
+                FROM triage_actions
+                GROUP BY executed_at, action, dry_run
+                ORDER BY executed_at DESC, max_id DESC
+                LIMIT ?
+            )
             SELECT t.id, t.asset_id, t.action, t.album_id, t.dry_run, t.executed_at, t.details_json,
-                   a.original_file_name, a.visibility, a.stack_id AS current_stack_id, a.last_scanned_at
+                   a.original_file_name, a.visibility, a.stack_id AS current_stack_id, a.last_scanned_at,
+                   CASE
+                     WHEN t.action = 'archive' AND t.dry_run = 0 AND a.visibility = 'archive'
+                          AND {_LATEST_LIVE_ARCHIVE_CLAUSE}
+                     THEN 1 ELSE 0
+                   END AS archive_undoable
             FROM triage_actions t
+            JOIN recent_batches rb
+              ON rb.executed_at = t.executed_at
+             AND rb.action = t.action
+             AND rb.dry_run = t.dry_run
             LEFT JOIN assets a ON a.id = t.asset_id
-            ORDER BY t.executed_at DESC, t.id DESC
-            LIMIT ?
+            ORDER BY rb.executed_at DESC, rb.max_id DESC, t.id ASC
             """,
-            (max(1, limit) * 25,),
+            (max(1, limit),),
         )
         rows = await cur.fetchall()
         batches: dict[tuple[str, str, int], dict[str, Any]] = {}
         for row in rows:
             key = (str(row["executed_at"]), str(row["action"]), int(row["dry_run"]))
             if key not in batches:
-                if len(batches) >= limit:
-                    continue
                 batches[key] = {
                     "batch_id": f"{key[0]}|{key[1]}|{key[2]}",
                     "executed_at": key[0],
@@ -1320,7 +1346,7 @@ class TriageDB:
             if not b["album_name"] and details.get("album_name"):
                 b["album_name"] = str(details["album_name"])
 
-            if key[1] == "archive" and key[2] == 0 and str(row["visibility"] or "") == "archive":
+            if bool(row["archive_undoable"]):
                 b["_active_archive"] = True
 
             if key[1] == "stack" and key[2] == 0:
@@ -1360,7 +1386,9 @@ class TriageDB:
                             "winner_asset_id": win_id,
                             "promoted_favorite": bool(merge_raw.get("promoted_favorite")),
                             "album_ids": list(merge_raw.get("album_ids") or []),
+                            "album_names": list(merge_raw.get("album_names") or []),
                             "tag_ids": list(merge_raw.get("tag_ids") or []),
+                            "tag_names": list(merge_raw.get("tag_names") or []),
                             "copied_description": merge_raw.get("copied_description"),
                             "copied_rating": merge_raw.get("copied_rating"),
                             "copied_latitude": merge_raw.get("copied_latitude"),

@@ -40,6 +40,16 @@ def filename_stem_key(file_name: str | None) -> str | None:
     return stem or None
 
 
+def _normalized_parent_dir(original_path: str | None) -> str:
+    raw = (original_path or "").strip()
+    if not raw:
+        return ""
+    parent = str(Path(raw).parent).strip().lower()
+    if parent in ("", ".", "/", "\\"):
+        return ""
+    return parent
+
+
 def _parse_timestamp_seconds(ts: str | None) -> float | None:
     if not ts:
         return None
@@ -184,11 +194,8 @@ def cluster_and_rank_bursts(
             for raw_a in raws:
                 raw_id = str(raw_a["id"])
                 ts_r = _parse_timestamp_seconds(raw_a.get("file_created_at") or raw_a.get("created_at"))
-                dir_r = str(Path(str(raw_a.get("original_path") or "")).parent).lower()
-                cam_r = (
-                    (raw_a.get("exif_make") or "").strip().lower(),
-                    (raw_a.get("exif_model") or "").strip().lower(),
-                )
+                dir_r = _normalized_parent_dir(raw_a.get("original_path"))
+                emb_r = raw_a.get("clip_embedding")
                 for jpg_a in jpegs:
                     jpg_id = str(jpg_a["id"])
                     if dsu.find(raw_id) == dsu.find(jpg_id):
@@ -197,12 +204,11 @@ def cluster_and_rank_bursts(
                     if ts_r is not None and ts_j is not None:
                         matches = abs(ts_r - ts_j) <= pair_window
                     else:
-                        dir_j = str(Path(str(jpg_a.get("original_path") or "")).parent).lower()
-                        cam_j = (
-                            (jpg_a.get("exif_make") or "").strip().lower(),
-                            (jpg_a.get("exif_model") or "").strip().lower(),
+                        dir_j = _normalized_parent_dir(jpg_a.get("original_path"))
+                        sim = _cosine_similarity(emb_r, jpg_a.get("clip_embedding"))
+                        matches = (bool(dir_r) and dir_r == dir_j) or (
+                            sim is not None and sim >= clip_threshold
                         )
-                        matches = (bool(dir_r) and dir_r == dir_j) or (bool(cam_r[0]) and cam_r == cam_j)
                     if matches:
                         dsu.union(raw_id, jpg_id)
                         raw_jpeg_edges.update((raw_id, jpg_id))

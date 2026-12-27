@@ -534,12 +534,21 @@ class ImmichClient:
                 )
 
             next_cursor = assets_block.get("nextCursor")
-            next_page = assets_block.get("nextPage")
+            raw_next_page = assets_block.get("nextPage")
+            next_page = _as_int(raw_next_page) if raw_next_page not in (None, "") else None
+
+            # If a legacy server silently ignored unknown `filter` instead of 400ing and returned
+            # offset-based `nextPage` on page 1, discard the unfiltered items and re-run page 1 flat.
+            if use_filter_schema and cursor is None and page == 1 and next_page is not None and not next_cursor:
+                self._search_schema_mode = "legacy_flat"
+                use_filter_schema = False
+                page = 1
+                collected.clear()
+                seen_tokens.clear()
+                continue
+
             if use_filter_schema:
-                if next_cursor or next_page is None:
-                    self._search_schema_mode = "v4_filter"
-                else:
-                    self._search_schema_mode = "legacy_flat"
+                self._search_schema_mode = "v4_filter"
             else:
                 self._search_schema_mode = "legacy_flat"
 
@@ -562,12 +571,12 @@ class ImmichClient:
                 seen_tokens.add(token)
                 cursor = str(next_cursor)
                 use_filter_schema = True
-            elif next_page is not None:
+            elif next_page is not None and next_page > 0:
                 token = f"p:{next_page}"
                 if token in seen_tokens:
                     break
                 seen_tokens.add(token)
-                page = int(next_page)
+                page = next_page
                 use_filter_schema = False
             else:
                 break
@@ -754,9 +763,37 @@ class ImmichClient:
 
         for idx, tag_id in enumerate(cleaned_tags):
             try:
+                tag_failed_error: str | None = None
                 for chunk in _chunked([cleaned_asset]):
-                    await self._request("PUT", f"/tags/{tag_id}/assets", json={"ids": chunk})
-                attached.append(tag_id)
+                    resp = await self._request("PUT", f"/tags/{tag_id}/assets", json={"ids": chunk})
+                    if resp.content:
+                        data = _parse_json_value(resp, f"PUT /tags/{tag_id}/assets")
+                        if isinstance(data, list):
+                            for entry in data:
+                                if (
+                                    isinstance(entry, dict)
+                                    and str(entry.get("id") or "") == cleaned_asset
+                                    and entry.get("success") is False
+                                    and str(entry.get("error") or "").lower() != "duplicate"
+                                ):
+                                    tag_failed_error = str(entry.get("error") or "unknown")
+                                    break
+                if tag_failed_error is not None:
+                    if strict:
+                        if tag_failed_error == "no_permission":
+                            raise ImmichPermissionError(
+                                f"Failed attaching tag {tag_id} to {cleaned_asset}: {tag_failed_error}"
+                            )
+                        raise ImmichApiError(
+                            400,
+                            f"Failed attaching tag {tag_id} to {cleaned_asset}: {tag_failed_error}",
+                        )
+                    skipped.append(tag_id)
+                    warnings.append(
+                        f"Skipped attaching tag {tag_id}: server reported '{tag_failed_error}'."
+                    )
+                else:
+                    attached.append(tag_id)
             except ImmichPermissionError:
                 if strict:
                     raise

@@ -1220,3 +1220,351 @@ async def test_ui_merge_preview_badges_and_undo_history_drawer_selective_rollbac
         server.should_exit = True
         thread.join(timeout=5.0)
         await mock_client.close()
+
+
+@pytest.mark.asyncio
+async def test_bulk_id_response_soft_failures_for_albums_and_tags() -> None:
+    """HTTP 200 BulkIdResponseDto with success:false is surfaced as warning or error, while duplicate is ok."""
+    plan = plan_metadata_merge(
+        {"asset_id": "win-soft", "is_favorite": False, "album_ids": [], "tag_ids": []},
+        [
+            {
+                "asset_id": "los-soft",
+                "albums": [
+                    {"id": "alb-dup", "albumName": "Already There"},
+                    {"id": "alb-denied", "albumName": "Shared ReadOnly"},
+                ],
+                "tags": [
+                    {"id": "tag-dup", "name": "already"},
+                    {"id": "tag-denied", "name": "locked"},
+                ],
+            }
+        ],
+    )
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/albums/alb-dup/assets":
+            return httpx.Response(
+                200, json=[{"id": "win-soft", "success": False, "error": "duplicate"}]
+            )
+        if request.url.path == "/api/albums/alb-denied/assets":
+            return httpx.Response(
+                200, json=[{"id": "win-soft", "success": False, "error": "no_permission"}]
+            )
+        if request.url.path == "/api/tags/tag-dup/assets":
+            return httpx.Response(
+                200, json=[{"id": "win-soft", "success": False, "error": "duplicate"}]
+            )
+        if request.url.path == "/api/tags/tag-denied/assets":
+            return httpx.Response(
+                200, json=[{"id": "win-soft", "success": False, "error": "no_permission"}]
+            )
+        return httpx.Response(404)
+
+    async with ImmichClient(
+        "http://v4.local", "k", transport=httpx.MockTransport(_handler), max_retries=0
+    ) as client:
+        out = await apply_metadata_merge(client, plan, dry_run=False, strict=False)
+        assert out["album_ids"] == ["alb-dup"]
+        assert out["album_names"] == ["Already There"]
+        assert out["tag_ids"] == ["tag-dup"]
+        assert out["tag_names"] == ["already"]
+        assert any("alb-denied" in w and "no_permission" in w for w in out["warnings"])
+        assert any("tag-denied" in w and "no_permission" in w for w in out["warnings"])
+
+        with pytest.raises(ImmichPermissionError):
+            await apply_metadata_merge(client, plan, dry_run=False, strict=True)
+        with pytest.raises(ImmichPermissionError):
+            await client.add_tags_to_asset(["tag-denied"], "win-soft", strict=True)
+
+
+@pytest.mark.asyncio
+async def test_legacy_server_stripping_filter_reissues_flat_page1_and_handles_empty_next_page() -> None:
+    """Legacy server returning 200+nextPage on stripped filter discards page 1 and retries flat page 1."""
+    calls: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        calls.append(body)
+        if "filter" in body:
+            # Simulates NestJS ValidationPipe whitelist stripping `filter` and returning unfiltered page 1
+            return httpx.Response(
+                200,
+                json={
+                    "assets": {
+                        "count": 1,
+                        "items": [make_immich_asset_dto("unfiltered-leak", file_name="leak.jpg")],
+                        "nextPage": "2",
+                    }
+                },
+            )
+        page = int(body.get("page") or 1)
+        if page == 1:
+            assert body.get("albumIds") == ["alb-target"]
+            return httpx.Response(
+                200,
+                json={
+                    "assets": {
+                        "count": 1,
+                        "items": [make_immich_asset_dto("alb-only-1", file_name="a1.jpg")],
+                        "nextPage": "2",
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "assets": {
+                    "count": 1,
+                    "items": [make_immich_asset_dto("alb-only-2", file_name="a2.jpg")],
+                    "nextPage": "",  # empty string must terminate cleanly without ValueError
+                }
+            },
+        )
+
+    async with ImmichClient(
+        "http://v2-whitelist.local", "k", transport=httpx.MockTransport(_handler), max_retries=0
+    ) as client:
+        ids = await client.list_album_asset_ids("alb-target")
+        assert ids == {"alb-only-1", "alb-only-2"}
+        assert "unfiltered-leak" not in ids
+        assert client.search_schema_mode == "legacy_flat"
+        assert calls[0].get("filter") is not None
+        assert calls[1].get("page") == 1 and "filter" not in calls[1]
+        assert calls[2].get("page") == 2
+
+
+@pytest.mark.asyncio
+async def test_history_large_batch_no_truncation_rearchive_guard_and_stack_selective_undo(
+    tmp_path: Path,
+) -> None:
+    """Verify CTE batch grouping avoids truncation, undone archive never resurrects, and stack selective undo works."""
+    from immich_triage.client import ImmichAsset
+
+    settings = resolve_settings(data_dir=tmp_path / "hist_edge")
+    # Seed 65 assets for a large batch plus 4 assets for two stack batches
+    all_dtos = [
+        make_immich_asset_dto(f"93000000-0000-4000-8000-{i:012d}", file_name=f"IMG_{i:04d}.jpg")
+        for i in range(69)
+    ]
+    mock_state = MockImmichState(require_v3_filter=True, assets=all_dtos)
+
+    async with TriageDB(settings.db_path) as db:
+        await db.upsert_assets([ImmichAsset.from_api(a) for a in all_dtos])
+
+        # 1. Log a 65-asset archive batch (older) and a 1-asset re-archive batch (newer)
+        batch1_ids = [d["id"] for d in all_dtos[:65]]
+        t1 = "2026-12-27T10:00:00+00:00"
+        t2 = "2026-12-27T10:01:00+00:00"
+        t3 = "2026-12-27T10:02:00+00:00"
+        await db.record_actions(batch1_ids, "archive", executed_at=t1)
+
+        # Undo batch1, then re-archive batch1[0] in a newer batch t3
+        await db.record_actions(batch1_ids, "restore", details={"undo_of": t1}, executed_at=t2)
+        await db.record_actions([batch1_ids[0]], "archive", executed_at=t3)
+
+        batches = await db.list_action_batches(limit=3)
+        assert len(batches) == 3
+        by_ts = {b["executed_at"]: b for b in batches}
+        # Large 65-asset batch is NOT truncated and its older undone archive is NOT undoable
+        assert by_ts[t1]["asset_count"] == 65
+        assert by_ts[t1]["can_undo"] is False
+        assert await db.get_latest_undoable_batch(executed_at=t1) is None
+        # Latest re-archive batch IS undoable
+        assert by_ts[t3]["asset_count"] == 1
+        assert by_ts[t3]["can_undo"] is True
+
+    # 2. Selective undo of an older stack batch via FastAPI POST /api/undo
+    mock_client = ImmichClient(
+        "http://mock.local",
+        mock_state.api_key,
+        transport=httpx.ASGITransport(app=create_mock_immich_app(mock_state)),
+    )
+    app = create_app(settings, dry_run=False, client_override=mock_client)
+    s1_ids = [all_dtos[65]["id"], all_dtos[66]["id"]]
+    s2_ids = [all_dtos[67]["id"], all_dtos[68]["id"]]
+
+    async with TriageDB(settings.db_path) as db:
+        await db.replace_burst_groups(
+            [
+                BurstGroupRecord(
+                    group_id="burst:stk1",
+                    source="timestamp_clip",
+                    winner_asset_id=s1_ids[0],
+                    members=[
+                        BurstMemberRecord(s1_ids[0], 1, 90.0, True, False, ["KEEP #1"]),
+                        BurstMemberRecord(s1_ids[1], 2, 70.0, False, False, ["Softer"]),
+                    ],
+                ),
+                BurstGroupRecord(
+                    group_id="burst:stk2",
+                    source="timestamp_clip",
+                    winner_asset_id=s2_ids[0],
+                    members=[
+                        BurstMemberRecord(s2_ids[0], 1, 91.0, True, False, ["KEEP #1"]),
+                        BurstMemberRecord(s2_ids[1], 2, 71.0, False, False, ["Softer"]),
+                    ],
+                ),
+            ]
+        )
+
+    with TestClient(app) as client:
+        r_s1 = client.post("/api/actions", json={"asset_ids": s1_ids, "action": "stack"})
+        assert r_s1.status_code == 200
+        time.sleep(0.02)
+        r_s2 = client.post("/api/actions", json={"asset_ids": s2_ids, "action": "stack"})
+        assert r_s2.status_code == 200
+
+        hist_batches = client.get("/api/history?limit=10").json()["items"]
+        stack_batches = [b for b in hist_batches if b["action"] == "stack"]
+        assert len(stack_batches) == 2
+        # Oldest stack batch is index 1 (newest first)
+        ts_s1 = stack_batches[1]["executed_at"]
+        assert stack_batches[1]["can_undo"] is True
+
+        assert len(mock_state.stacks) == 2
+        # Selectively undo the OLDER stack batch (s1) while leaving s2 stacked
+        r_undo = client.post("/api/undo", json={"action": "stack", "batch_timestamp": ts_s1})
+        assert r_undo.status_code == 200
+        assert r_undo.json()["undone"] is True
+        assert len(mock_state.stacks) == 1
+        remaining_stack = next(iter(mock_state.stacks.values()))
+        assert set(remaining_stack["assetIds"]) == set(s2_ids)
+    await mock_client.close()
+
+
+def test_raw_jpeg_missing_timestamp_no_false_pair_and_tier2_preference_guard() -> None:
+    """Missing timestamps with empty original_path must not pair; positive CLIP/dir pairs safely."""
+    import numpy as np
+
+    from immich_triage.bursts import cluster_and_rank_bursts, is_raw_filename
+
+    base = {
+        "visibility": "timeline",
+        "exif_make": "Sony",
+        "exif_model": "A7IV",
+        "sharpness_subject": 120.0,
+        "clip_quality_score": 0.8,
+        "width": 4000,
+        "height": 3000,
+        "file_size_bytes": 10_000_000,
+        "face_count": 0,
+        "eyes_open_score": 0.5,
+        "blink_detected": False,
+        "exposure_flag": "ok",
+        "junk_category": None,
+        "is_favorite": False,
+    }
+    # Same stem, same camera, missing timestamps, empty original_path, no CLIP -> MUST NOT pair
+    no_ts_empty = [
+        {**base, "id": "raw-1", "original_file_name": "IMG_0001.DNG", "original_path": ""},
+        {**base, "id": "jpg-1", "original_file_name": "IMG_0001.JPG", "original_path": ""},
+    ]
+    assert cluster_and_rank_bursts(no_ts_empty, [], pair_raw_jpeg=True) == []
+
+    # Same stem, missing timestamps, matching non-empty directory -> pairs
+    same_dir = [
+        {**base, "id": "raw-2", "original_file_name": "IMG_0002.DNG", "original_path": "/DCIM/101/IMG_0002.DNG"},
+        {**base, "id": "jpg-2", "original_file_name": "IMG_0002.JPG", "original_path": "/DCIM/101/IMG_0002.JPG"},
+    ]
+    assert len(cluster_and_rank_bursts(same_dir, [], pair_raw_jpeg=True)) == 1
+
+    # Same stem, missing timestamps, empty paths, matching CLIP embedding -> pairs
+    emb = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    same_clip = [
+        {**base, "id": "raw-3", "original_file_name": "IMG_0003.DNG", "original_path": "", "clip_embedding": emb},
+        {**base, "id": "jpg-3", "original_file_name": "IMG_0003.JPG", "original_path": "", "clip_embedding": emb},
+    ]
+    assert len(cluster_and_rank_bursts(same_clip, [], pair_raw_jpeg=True)) == 1
+
+    # RAW + PNG + JPEG with --prefer-raw puts RAW at #1 ahead of PNG (#2) and JPEG (#3)
+    mixed = [
+        {**base, "id": "a-raw", "original_file_name": "DSC_9.ARW", "file_created_at": "2026-12-01T08:00:00Z", "sharpness_subject": 100.0, "clip_embedding": emb},
+        {**base, "id": "b-png", "original_file_name": "DSC_9.PNG", "file_created_at": "2026-12-01T08:00:01Z", "sharpness_subject": 150.0, "clip_embedding": emb},
+        {**base, "id": "c-jpg", "original_file_name": "DSC_9.JPG", "file_created_at": "2026-12-01T08:00:02Z", "sharpness_subject": 140.0, "clip_embedding": emb},
+    ]
+    groups = cluster_and_rank_bursts(mixed, [], raw_jpeg_preference="raw")
+    assert len(groups) == 1
+    assert groups[0].members[0].asset_id == "a-raw"
+    assert is_raw_filename(next(r["original_file_name"] for r in mixed if r["id"] == groups[0].members[0].asset_id))
+    assert not is_raw_filename(next(r["original_file_name"] for r in mixed if r["id"] == groups[0].members[1].asset_id))
+
+
+@pytest.mark.asyncio
+async def test_winner_live_read_failure_blocks_non_additive_overwrite_and_preview_and_config_default(
+    tmp_path: Path,
+) -> None:
+    """Failed live GET /assets/{winner_id} skips overwriting description/rating/GPS; merge-preview & settings default honored."""
+    win_id = "83000000-0000-4000-8000-000000000001"
+    los_id = "83000000-0000-4000-8000-000000000002"
+    settings = resolve_settings(
+        data_dir=tmp_path / "winner_read_fail",
+        preserve_metadata=False,
+    )
+    mock_state = await _seed_kyoto_burst_db(
+        settings,
+        win_id,
+        los_id,
+        group_id="dup:live-fail",
+        description="Loser caption should not overwrite unverified winner",
+    )
+    mock_state.assets[1]["exifInfo"]["rating"] = 5
+    mock_state.assets[1]["exifInfo"]["latitude"] = 35.0116
+    mock_state.assets[1]["exifInfo"]["longitude"] = 135.7681
+
+    inner_app = create_mock_immich_app(mock_state)
+    inner_transport = httpx.ASGITransport(app=inner_app)
+    fail_winner_get = [True]
+
+    async def _intercept(request: httpx.Request) -> httpx.Response:
+        if fail_winner_get[0] and request.method == "GET" and request.url.path == f"/api/assets/{win_id}":
+            return httpx.Response(403, json={"message": "Missing asset.read"})
+        return await inner_transport.handle_async_request(request)
+
+    mock_client = ImmichClient(
+        "http://mock.local",
+        mock_state.api_key,
+        transport=httpx.MockTransport(_intercept),
+        max_retries=0,
+    )
+    app = create_app(settings, dry_run=False, client_override=mock_client)
+
+    with TestClient(app) as client:
+        # 1. Server exposes settings.preserve_metadata=False in /api/stats and respects it as default
+        stats = client.get("/api/stats").json()
+        assert stats["preserve_metadata"] is False
+
+        # 2. merge-preview returns 404 for unknown group, and skips non-additive fields when winner GET fails
+        assert client.get("/api/bursts/dup:does-not-exist/merge-preview").status_code == 404
+        prev = client.get("/api/bursts/dup:live-fail/merge-preview").json()
+        assert prev["plan"]["promoted_favorite"] is True
+        assert prev["plan"]["copied_description"] is None
+        assert prev["plan"]["copied_rating"] is None
+        assert prev["plan"]["copied_latitude"] is None
+        assert any("could not be verified" in w for w in prev["warnings"])
+
+        # 3. Executing archive with preserve_metadata=True while winner GET fails does NOT overwrite description/rating/GPS
+        res = client.post(
+            "/api/actions",
+            json={"asset_ids": [los_id], "action": "archive", "preserve_metadata": True},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["metadata_merges"][0]["promoted_favorite"] is True
+        assert body["metadata_merges"][0]["copied_description"] is None
+        assert body["metadata_merges"][0]["copied_rating"] is None
+        assert body["metadata_merges"][0]["copied_latitude"] is None
+        assert mock_state.assets[0]["isFavorite"] is True
+        assert mock_state.assets[0]["exifInfo"]["description"] is None
+        assert mock_state.assets[0]["exifInfo"].get("rating") is None
+
+        # 4. Restore and archive omitting preserve_metadata -> inherits settings.preserve_metadata=False
+        fail_winner_get[0] = False
+        mock_state.assets[0]["isFavorite"] = False
+        client.post("/api/actions", json={"asset_ids": [los_id], "action": "restore"})
+        res_default = client.post("/api/actions", json={"asset_ids": [los_id], "action": "archive"})
+        assert res_default.status_code == 200
+        assert res_default.json()["preserve_metadata"] is False
+        assert mock_state.assets[0]["isFavorite"] is False
+    await mock_client.close()
+

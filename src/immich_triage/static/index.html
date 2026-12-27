@@ -1056,7 +1056,7 @@
           <button type="button" id="btn-select-losers">Select Losers [S]</button>
           <button type="button" id="btn-burst-keep-all" class="keep-btn">Keep All [X]</button>
           <button type="button" id="btn-burst-stack" class="keep-btn">Stack group (KEEP #1 on top)</button>
-          <label class="select-label" title="Copy favorite, albums, tags, and description from culled losers onto KEEP #1 before archiving or trashing">
+          <label class="select-label" title="Copy favorite, albums, tags, description, rating, and GPS from culled losers onto KEEP #1 before archiving or trashing">
             <input id="chk-preserve-metadata" type="checkbox" checked>
             Preserve metadata
           </label>
@@ -1245,6 +1245,7 @@
       mergePreview: null,
       mergePreviewKey: "",
       mergePreviewSeq: 0,
+      historySeq: 0,
       stats: null,
     };
 
@@ -1347,6 +1348,10 @@
         ]);
         applyHealth(health);
         applyStats(stats);
+        if (typeof stats.preserve_metadata === "boolean") {
+          state.preserveMetadata = stats.preserve_metadata;
+          el("chk-preserve-metadata").checked = state.preserveMetadata;
+        }
         state.bursts = burstsData.items || [];
         state.burstsTotal = burstsData.total ?? state.bursts.length;
         state.junk = junkData.items || [];
@@ -1425,6 +1430,7 @@
       el("btn-junk-restore").hidden = !state.junkIncludeActed;
       state.mergePreview = null;
       state.mergePreviewKey = "";
+      state.mergePreviewSeq += 1;
       syncBurstSelection();
       renderBurstGroup();
       renderJunkGrid();
@@ -1541,7 +1547,19 @@
       const bar = el("burst-merge-preview");
       const grp = state.bursts[state.groupIdx];
       const preview = state.mergePreview;
-      if (!grp || !preview || preview.group_id !== grp.group_id || !preview.plan || !preview.plan.has_changes) {
+      const selectedLosers = grp
+        ? (grp.members || []).filter((m) => !m.is_winner && state.burstSelected.has(m.asset_id))
+        : [];
+      const winnerAlsoSelected = Boolean(grp && state.burstSelected.has(grp.winner_asset_id));
+      if (
+        !grp ||
+        !selectedLosers.length ||
+        winnerAlsoSelected ||
+        !preview ||
+        preview.group_id !== grp.group_id ||
+        !preview.plan ||
+        !preview.plan.has_changes
+      ) {
         bar.hidden = true;
         bar.replaceChildren();
         return;
@@ -1566,39 +1584,80 @@
       bar.appendChild(summary);
     }
 
+    function applyMergePreviewToCards() {
+      renderMergePreviewBar();
+      const grp = state.bursts[state.groupIdx];
+      const grid = el("burst-grid");
+      const activePreview =
+        grp && state.mergePreview && state.mergePreview.group_id === grp.group_id
+          ? state.mergePreview
+          : null;
+      const winnerAlsoSelected = Boolean(grp && state.burstSelected.has(grp.winner_asset_id));
+
+      for (const card of grid.querySelectorAll("article.card[data-asset-id]")) {
+        const assetId = card.dataset.assetId;
+        const slot = card.querySelector(".merge-transfer-slot");
+        if (!slot) continue;
+        slot.replaceChildren();
+        if (!grp || winnerAlsoSelected || assetId === grp.winner_asset_id || !state.burstSelected.has(assetId)) {
+          slot.hidden = true;
+          continue;
+        }
+        const loserTransfer = activePreview && activePreview.per_loser ? activePreview.per_loser[assetId] : null;
+        if (loserTransfer && loserTransfer.has_transfers) {
+          const transferParts = formatTransferParts(loserTransfer);
+          if (transferParts.length) {
+            const pill = document.createElement("div");
+            pill.className = "merge-transfer-pill";
+            if (!state.preserveMetadata) pill.classList.add("is-disabled");
+            pill.textContent = `\u2192 KEEP #1: ${transferParts.join(" · ")}`;
+            slot.appendChild(pill);
+            slot.hidden = false;
+            continue;
+          }
+        }
+        slot.hidden = true;
+      }
+    }
+
     async function loadBurstMergePreview() {
       const grp = state.bursts[state.groupIdx];
       if (!grp || !grp.members || grp.members.length < 2) {
         state.mergePreview = null;
         state.mergePreviewKey = "";
-        renderMergePreviewBar();
+        state.mergePreviewSeq += 1;
+        applyMergePreviewToCards();
         return;
       }
       const selectedLosers = grp.members
         .filter((m) => !m.is_winner && state.burstSelected.has(m.asset_id))
         .map((m) => m.asset_id);
-      const targetLosers = selectedLosers.length
-        ? selectedLosers
-        : grp.members.filter((m) => !m.is_winner).map((m) => m.asset_id);
-      const cacheKey = `${grp.group_id}|${grp.winner_asset_id}|${targetLosers.join(",")}`;
+      if (!selectedLosers.length || state.burstSelected.has(grp.winner_asset_id)) {
+        state.mergePreview = null;
+        state.mergePreviewKey = "";
+        state.mergePreviewSeq += 1;
+        applyMergePreviewToCards();
+        return;
+      }
+      const cacheKey = `${grp.group_id}|${grp.winner_asset_id}|${selectedLosers.join(",")}`;
       if (cacheKey === state.mergePreviewKey && state.mergePreview) {
-        renderMergePreviewBar();
+        applyMergePreviewToCards();
         return;
       }
       const seq = ++state.mergePreviewSeq;
       try {
-        const qs = targetLosers.map((id) => `loser_ids=${encodeURIComponent(id)}`).join("&");
+        const qs = selectedLosers.map((id) => `loser_ids=${encodeURIComponent(id)}`).join("&");
         const url = `/api/bursts/${encodeURIComponent(grp.group_id)}/merge-preview${qs ? `?${qs}` : ""}`;
         const data = await apiJson(url);
         if (seq !== state.mergePreviewSeq) return;
         state.mergePreview = data;
         state.mergePreviewKey = cacheKey;
-        renderBurstGroup({ skipPreviewFetch: true });
+        applyMergePreviewToCards();
       } catch {
         if (seq !== state.mergePreviewSeq) return;
         state.mergePreview = null;
         state.mergePreviewKey = cacheKey;
-        renderMergePreviewBar();
+        applyMergePreviewToCards();
       }
     }
 
@@ -1651,12 +1710,13 @@
       }
       el("group-indicator").textContent = `Group ${state.groupIdx + 1} / ${state.bursts.length}`;
       const srcBadge = el("group-source-badge");
-      srcBadge.textContent = grp.source.replace("_", " ");
+      srcBadge.textContent = grp.source.replaceAll("_", " ");
       srcBadge.hidden = false;
 
       grp.members.forEach((member, idx) => {
         const card = document.createElement("article");
         card.className = "card";
+        card.dataset.assetId = member.asset_id;
         if (member.is_winner) card.classList.add("is-winner");
         if (state.burstSelected.has(member.asset_id)) card.classList.add("is-selected");
 
@@ -1724,24 +1784,10 @@
         }
         body.appendChild(reasons);
 
-        const activePreview =
-          state.mergePreview && state.mergePreview.group_id === grp.group_id
-            ? state.mergePreview
-            : null;
-        const loserTransfer =
-          !member.is_winner && activePreview && activePreview.per_loser
-            ? activePreview.per_loser[member.asset_id]
-            : null;
-        if (loserTransfer && loserTransfer.has_transfers) {
-          const transferParts = formatTransferParts(loserTransfer);
-          if (transferParts.length) {
-            const pill = document.createElement("div");
-            pill.className = "merge-transfer-pill";
-            if (!state.preserveMetadata) pill.classList.add("is-disabled");
-            pill.textContent = `\u2192 KEEP #1: ${transferParts.join(" · ")}`;
-            body.appendChild(pill);
-          }
-        }
+        const transferSlot = document.createElement("div");
+        transferSlot.className = "merge-transfer-slot";
+        transferSlot.hidden = true;
+        body.appendChild(transferSlot);
 
         const actions = document.createElement("div");
         actions.className = "card-actions";
@@ -1782,7 +1828,7 @@
         card.appendChild(body);
         grid.appendChild(card);
       });
-      renderMergePreviewBar();
+      applyMergePreviewToCards();
       updateActionButtonLabels();
       if (!skipPreviewFetch) {
         loadBurstMergePreview();
@@ -2680,7 +2726,7 @@
         const extraNote = notes.length ? ` Warning: ${notes.join(" ")}` : "";
         const metaNote =
           state.preserveMetadata && state.view === "bursts"
-            ? " Winner metadata preservation is enabled (favorite, albums, tags, and description transfer to KEEP #1 first)."
+            ? " Winner metadata preservation is enabled (favorite, albums, tags, description, rating, and GPS transfer to KEEP #1 first)."
             : "";
         el("trash-dialog-body").textContent =
           `Move ${ids.length} selected asset(s) to Immich Trash? Uses DELETE /api/assets with force: false.${metaNote}${extraNote}`;
@@ -2754,6 +2800,7 @@
     const historyDialog = el("history-dialog");
 
     async function loadHistoryDrawer() {
+      const seq = ++state.historySeq;
       const list = el("history-list");
       list.replaceChildren();
       const loading = document.createElement("p");
@@ -2762,6 +2809,7 @@
       list.appendChild(loading);
       try {
         const data = await apiJson("/api/history?limit=40");
+        if (seq !== state.historySeq) return;
         const items = data.items || [];
         list.replaceChildren();
         if (!items.length) {
@@ -2807,8 +2855,12 @@
                     batch_timestamp: batch.executed_at,
                   }),
                 });
-                const modeNote = res.dry_run ? " (dry run)" : "";
-                showToast(`UNDO${modeNote}: rolled back ${batch.action} batch (${res.count} asset(s)).`);
+                if (!res.undone) {
+                  showToast("Nothing to undo: this batch was already rolled back or superseded.");
+                } else {
+                  const modeNote = res.dry_run ? " (dry run)" : "";
+                  showToast(`UNDO${modeNote}: rolled back ${batch.action} batch (${res.count} asset(s)).`);
+                }
                 await refreshData();
                 await loadHistoryDrawer();
               } catch (err) {
@@ -2842,6 +2894,7 @@
           list.appendChild(card);
         }
       } catch (err) {
+        if (seq !== state.historySeq) return;
         list.replaceChildren();
         const errEl = document.createElement("p");
         errEl.className = "history-meta";
@@ -2928,7 +2981,7 @@
 
     el("chk-preserve-metadata").addEventListener("change", (e) => {
       state.preserveMetadata = e.target.checked;
-      renderBurstGroup({ skipPreviewFetch: true });
+      applyMergePreviewToCards();
     });
 
     el("btn-history").addEventListener("click", openHistoryDrawer);

@@ -142,6 +142,7 @@ class AssetMetadataSnapshot:
     latitude: float | None = None
     longitude: float | None = None
     rank: int | None = None
+    live_read_failed: bool = False
 
 
 @dataclass(slots=True)
@@ -533,8 +534,31 @@ async def apply_metadata_merge(
 
     for alb_id in plan.album_ids:
         try:
-            await client.add_assets_to_album(alb_id, [plan.winner_asset_id])
-            applied_album_ids.append(alb_id)
+            resp_items = await client.add_assets_to_album(alb_id, [plan.winner_asset_id])
+            alb_failed_err: str | None = None
+            for entry in resp_items:
+                if (
+                    str(entry.get("id") or "") == plan.winner_asset_id
+                    and entry.get("success") is False
+                    and str(entry.get("error") or "").lower() != "duplicate"
+                ):
+                    alb_failed_err = str(entry.get("error") or "unknown")
+                    break
+            if alb_failed_err is not None:
+                if strict:
+                    if alb_failed_err == "no_permission":
+                        raise ImmichPermissionError(
+                            f"Failed adding winner {plan.winner_asset_id} to album {alb_id}: {alb_failed_err}"
+                        )
+                    raise ImmichApiError(
+                        400,
+                        f"Failed adding winner {plan.winner_asset_id} to album {alb_id}: {alb_failed_err}",
+                    )
+                warnings.append(
+                    f"Skipped adding winner {plan.winner_asset_id} to album {alb_id}: server reported '{alb_failed_err}'."
+                )
+            else:
+                applied_album_ids.append(alb_id)
         except ImmichPermissionError:
             if strict:
                 raise
@@ -627,22 +651,26 @@ async def _fetch_asset_metadata_snapshot(
                 latitude=cached.latitude,
                 longitude=cached.longitude,
                 rank=rank,
+                live_read_failed=cached.live_read_failed,
             )
         return cached
 
     asset_obj: ImmichAsset | None = None
+    live_failed = False
     if client is not None:
         try:
             asset_obj = await client.get_asset(asset_id)
         except ImmichPermissionError:
             if strict:
                 raise
+            live_failed = True
             warnings.append(
                 f"Could not read live metadata for {asset_id}: API key lacks asset.read permission (HTTP 403)."
             )
         except ImmichApiError as exc:
             if exc.status_code != 404 or strict:
                 raise
+            live_failed = True
             warnings.append(
                 f"Could not read live metadata for {asset_id} (HTTP 404); falling back to cached state."
             )
@@ -666,8 +694,9 @@ async def _fetch_asset_metadata_snapshot(
                 "is_favorite": bool(db_row.get("is_favorite", raw_meta.get("isFavorite", False))),
             }
         )
+        snap.live_read_failed = live_failed
     else:
-        snap = AssetMetadataSnapshot(asset_id=asset_id)
+        snap = AssetMetadataSnapshot(asset_id=asset_id, live_read_failed=live_failed)
 
     if client is not None and not skip_album_reads[0]:
         try:
@@ -694,6 +723,32 @@ async def _fetch_asset_metadata_snapshot(
     return snap
 
 
+def _guard_non_additive_fields_if_winner_unverified(
+    plan: MetadataMergePlan,
+    winner_snap: AssetMetadataSnapshot,
+    warnings: list[str],
+) -> None:
+    """Never overwrite non-additive winner fields when live GET /assets/{winner_id} failed."""
+    if not winner_snap.live_read_failed:
+        return
+    if (
+        plan.copied_description is not None
+        or plan.copied_rating is not None
+        or plan.copied_latitude is not None
+    ):
+        plan.copied_description = None
+        plan.copied_description_from = None
+        plan.copied_rating = None
+        plan.copied_rating_from = None
+        plan.copied_latitude = None
+        plan.copied_longitude = None
+        plan.copied_location_from = None
+        warnings.append(
+            f"Skipped overwriting description/rating/GPS on winner {winner_snap.asset_id} "
+            "because live winner metadata could not be verified."
+        )
+
+
 async def _preserve_winner_metadata_for_groups(
     db: TriageDB,
     client: ImmichClient | None,
@@ -713,15 +768,14 @@ async def _preserve_winner_metadata_for_groups(
     snapshot_cache: dict[str, AssetMetadataSnapshot] = {}
     skip_album_reads = [False]
     local_rows = dict(rows_by_id or {})
-    if client is None:
-        needed_ids = [
-            aid
-            for grp in group_targets
-            for aid in (str(grp["winner_asset_id"]), *(str(x) for x in grp["loser_asset_ids"]))
-            if aid not in local_rows or "raw_meta_json" not in local_rows[aid]
-        ]
-        if needed_ids:
-            local_rows.update(await db.get_assets_by_ids(needed_ids))
+    needed_ids = [
+        aid
+        for grp in group_targets
+        for aid in (str(grp["winner_asset_id"]), *(str(x) for x in grp["loser_asset_ids"]))
+        if aid not in local_rows or "raw_meta_json" not in local_rows[aid]
+    ]
+    if needed_ids:
+        local_rows.update(await db.get_assets_by_ids(needed_ids))
 
     for grp in group_targets:
         gid = str(grp["group_id"])
@@ -764,6 +818,7 @@ async def _preserve_winner_metadata_for_groups(
             exclude_album_ids=exclude_album_ids,
             group_id=gid,
         )
+        _guard_non_additive_fields_if_winner_unverified(plan, winner_snap, fetch_warnings)
         if fetch_warnings:
             plan.warnings = list(dict.fromkeys([*fetch_warnings, *plan.warnings]))
 
@@ -782,7 +837,9 @@ async def _preserve_winner_metadata_for_groups(
             "group_id": gid,
             "winner_asset_id": winner_id,
             "album_ids": list(plan.album_ids if dry_run else outcome["album_ids"]),
+            "album_names": list(plan.album_names if dry_run else outcome["album_names"]),
             "tag_ids": list(plan.tag_ids if dry_run else outcome["tag_ids"]),
+            "tag_names": list(plan.tag_names if dry_run else outcome["tag_names"]),
             "promoted_favorite": bool(plan.promoted_favorite if dry_run else outcome["promoted_favorite"]),
             "copied_description": (
                 plan.copied_description if dry_run else outcome["copied_description"]
@@ -864,6 +921,7 @@ async def preview_burst_metadata_merge(
         exclude_album_names=exclude_album_names,
         group_id=group_id,
     )
+    _guard_non_additive_fields_if_winner_unverified(plan, winner_snap, fetch_warnings)
     if fetch_warnings:
         plan.warnings = list(dict.fromkeys([*fetch_warnings, *plan.warnings]))
 
@@ -1206,8 +1264,8 @@ async def _run_tier2_focus_tiebreakers(
         if raw_jpeg_preference in ("raw", "jpeg") and len(group.members) >= 2:
             f0 = (asset_lookup.get(group.members[0].asset_id) or {}).get("original_file_name")
             f1 = (asset_lookup.get(group.members[1].asset_id) or {}).get("original_file_name")
-            if (is_raw_filename(f0) and is_jpeg_filename(f1)) or (
-                is_jpeg_filename(f0) and is_raw_filename(f1)
+            if (raw_jpeg_preference == "raw" and is_raw_filename(f0) and not is_raw_filename(f1)) or (
+                raw_jpeg_preference == "jpeg" and is_jpeg_filename(f0) and not is_jpeg_filename(f1)
             ):
                 # Do not override an explicit --prefer-raw / --prefer-jpeg primary decision via focus swap.
                 continue
