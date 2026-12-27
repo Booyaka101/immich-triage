@@ -1566,19 +1566,25 @@
       return parts;
     }
 
+    function currentMergePreviewKey(grp) {
+      if (!grp || !grp.members || grp.members.length < 2) return "";
+      if (state.burstSelected.has(grp.winner_asset_id)) return "";
+      const selectedLoserIds = grp.members
+        .filter((m) => !m.is_winner && state.burstSelected.has(m.asset_id))
+        .map((m) => m.asset_id);
+      if (!selectedLoserIds.length) return "";
+      return `${grp.group_id}|${grp.winner_asset_id}|${selectedLoserIds.join(",")}`;
+    }
+
     function renderMergePreviewBar() {
       const bar = el("burst-merge-preview");
       const grp = state.bursts[state.groupIdx];
       const preview = state.mergePreview;
-      const selectedLosers = grp
-        ? (grp.members || []).filter((m) => !m.is_winner && state.burstSelected.has(m.asset_id))
-        : [];
-      const winnerAlsoSelected = Boolean(grp && state.burstSelected.has(grp.winner_asset_id));
+      const expectedKey = currentMergePreviewKey(grp);
       if (
-        !grp ||
-        !selectedLosers.length ||
-        winnerAlsoSelected ||
+        !expectedKey ||
         !preview ||
+        state.mergePreviewKey !== expectedKey ||
         preview.group_id !== grp.group_id ||
         !preview.plan ||
         !preview.plan.has_changes
@@ -1611,18 +1617,21 @@
       renderMergePreviewBar();
       const grp = state.bursts[state.groupIdx];
       const grid = el("burst-grid");
+      const expectedKey = currentMergePreviewKey(grp);
       const activePreview =
-        grp && state.mergePreview && state.mergePreview.group_id === grp.group_id
+        expectedKey &&
+        state.mergePreview &&
+        state.mergePreviewKey === expectedKey &&
+        state.mergePreview.group_id === grp.group_id
           ? state.mergePreview
           : null;
-      const winnerAlsoSelected = Boolean(grp && state.burstSelected.has(grp.winner_asset_id));
 
       for (const card of grid.querySelectorAll("article.card[data-asset-id]")) {
         const assetId = card.dataset.assetId;
         const slot = card.querySelector(".merge-transfer-slot");
         if (!slot) continue;
         slot.replaceChildren();
-        if (!grp || winnerAlsoSelected || assetId === grp.winner_asset_id || !state.burstSelected.has(assetId)) {
+        if (!expectedKey || assetId === grp.winner_asset_id || !state.burstSelected.has(assetId)) {
           slot.hidden = true;
           continue;
         }
@@ -1645,28 +1654,21 @@
 
     async function loadBurstMergePreview() {
       const grp = state.bursts[state.groupIdx];
-      if (!grp || !grp.members || grp.members.length < 2) {
+      const cacheKey = currentMergePreviewKey(grp);
+      if (!cacheKey) {
         state.mergePreview = null;
         state.mergePreviewKey = "";
         state.mergePreviewSeq += 1;
+        applyMergePreviewToCards();
+        return;
+      }
+      if (cacheKey === state.mergePreviewKey && state.mergePreview) {
         applyMergePreviewToCards();
         return;
       }
       const selectedLosers = grp.members
         .filter((m) => !m.is_winner && state.burstSelected.has(m.asset_id))
         .map((m) => m.asset_id);
-      if (!selectedLosers.length || state.burstSelected.has(grp.winner_asset_id)) {
-        state.mergePreview = null;
-        state.mergePreviewKey = "";
-        state.mergePreviewSeq += 1;
-        applyMergePreviewToCards();
-        return;
-      }
-      const cacheKey = `${grp.group_id}|${grp.winner_asset_id}|${selectedLosers.join(",")}`;
-      if (cacheKey === state.mergePreviewKey && state.mergePreview) {
-        applyMergePreviewToCards();
-        return;
-      }
       const seq = ++state.mergePreviewSeq;
       try {
         const qs = selectedLosers.map((id) => `loser_ids=${encodeURIComponent(id)}`).join("&");

@@ -1610,16 +1610,23 @@ async def test_winner_live_read_failure_blocks_non_additive_overwrite_and_previe
         assert res_default.json()["preserve_metadata"] is False
         assert mock_state.assets[0]["isFavorite"] is False
 
-        # 5. Merge preview returns empty plan when burst is dismissed or winner is not on timeline
+        # 5. Merge preview returns empty plan when winner is not on timeline OR when burst is dismissed
         client.post("/api/actions", json={"asset_ids": [los_id], "action": "restore"})
-        client.post("/api/bursts/dup:live-fail/dismiss", json={"dismissed": True})
-        prev_dismissed = client.get("/api/bursts/dup:live-fail/merge-preview").json()
-        assert prev_dismissed["plan"]["has_changes"] is False
-        assert prev_dismissed["per_loser"] == {}
-        client.post("/api/bursts/dup:live-fail/dismiss", json={"dismissed": False})
+        prev_active = client.get("/api/bursts/dup:live-fail/merge-preview").json()
+        assert prev_active["plan"]["has_changes"] is True
+
+        # Archive winner (group NOT dismissed yet) -> winner_visibility != 'timeline' branch returns empty plan
         client.post("/api/actions", json={"asset_ids": [win_id], "action": "archive"})
         prev_archived_winner = client.get("/api/bursts/dup:live-fail/merge-preview").json()
         assert prev_archived_winner["plan"]["has_changes"] is False
         assert prev_archived_winner["per_loser"] == {}
+
+        # Restore winner -> preview active again, then dismiss group -> dismissed branch returns empty plan
+        client.post("/api/actions", json={"asset_ids": [win_id], "action": "restore"})
+        assert client.get("/api/bursts/dup:live-fail/merge-preview").json()["plan"]["has_changes"] is True
+        client.post("/api/bursts/dup:live-fail/dismiss")
+        prev_dismissed = client.get("/api/bursts/dup:live-fail/merge-preview").json()
+        assert prev_dismissed["plan"]["has_changes"] is False
+        assert prev_dismissed["per_loser"] == {}
     await mock_client.close()
 
