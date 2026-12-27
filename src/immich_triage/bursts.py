@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 from datetime import datetime
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import numpy as np
@@ -16,6 +17,37 @@ NON_BURST_JUNK_CATEGORIES = frozenset({"meme", "screenshot", "receipt", "documen
 TIER2_TIEBREAKER_SCORE_GAP = 8.0
 _EAR_BLINK_THRESHOLD = 0.165
 _EYES_OPEN_THRESHOLD = 0.55
+
+RAW_EXTENSIONS = frozenset(
+    {".dng", ".cr2", ".cr3", ".nef", ".arw", ".raf", ".orf", ".rw2", ".pef", ".srw", ".sr2", ".kdc", ".mrw", ".3fr"}
+)
+JPEG_EXTENSIONS = frozenset({".jpg", ".jpeg", ".jpe", ".heic", ".heif", ".webp"})
+VALID_RAW_JPEG_PREFERENCES = frozenset({"auto", "raw", "jpeg"})
+
+
+def is_raw_filename(file_name: str | None) -> bool:
+    return bool(file_name and Path(file_name).suffix.lower() in RAW_EXTENSIONS)
+
+
+def is_jpeg_filename(file_name: str | None) -> bool:
+    return bool(file_name and Path(file_name).suffix.lower() in JPEG_EXTENSIONS)
+
+
+def filename_stem_key(file_name: str | None) -> str | None:
+    if not file_name:
+        return None
+    stem = Path(file_name).stem.strip().lower()
+    return stem or None
+
+
+def _normalized_parent_dir(original_path: str | None) -> str:
+    raw = (original_path or "").strip().replace("\\", "/")
+    if not raw:
+        return ""
+    parent = str(PurePosixPath(raw).parent).strip().lower()
+    if parent in ("", ".", "/"):
+        return ""
+    return parent
 
 
 def _parse_timestamp_seconds(ts: str | None) -> float | None:
@@ -71,8 +103,15 @@ def cluster_and_rank_bursts(
     *,
     window_seconds: float = 10.0,
     clip_threshold: float = 0.82,
+    raw_jpeg_preference: str = "auto",
+    pair_raw_jpeg: bool = False,
 ) -> list[BurstGroupRecord]:
-    """Merge Immich duplicate groups with timestamp+CLIP bursts and rank each cluster."""
+    """Merge Immich duplicates, timestamp+CLIP bursts, and optional RAW+JPEG stem pairs."""
+    pref = raw_jpeg_preference.strip().lower()
+    if pref not in VALID_RAW_JPEG_PREFERENCES:
+        raise ValueError(
+            f"Unsupported raw_jpeg_preference {raw_jpeg_preference!r}. Must be one of {sorted(VALID_RAW_JPEG_PREFERENCES)}."
+        )
     by_id: dict[str, dict[str, Any]] = {
         str(a["id"]): a for a in scored_assets if a.get("visibility", "timeline") != "archive"
     }
@@ -82,6 +121,7 @@ def cluster_and_rank_bursts(
     dsu = _DisjointSet(list(by_id.keys()))
     dup_edges: set[str] = set()
     ts_edges: set[str] = set()
+    raw_jpeg_edges: set[str] = set()
     dup_ids_by_asset: dict[str, set[str]] = {}
 
     # 1. Immich server-reported duplicate groups.
@@ -133,6 +173,46 @@ def cluster_and_rank_bursts(
                     dsu.union(id_i, id_j)
                     ts_edges.update((id_i, id_j))
 
+    # 3. Optional filename-stem RAW+JPEG pairing (e.g. DSC_0001.DNG + DSC_0001.jpg).
+    if pair_raw_jpeg:
+        pair_window = max(float(window_seconds), 60.0)
+        by_stem: dict[str, list[dict[str, Any]]] = {}
+        for asset in by_id.values():
+            if asset.get("junk_category") in NON_BURST_JUNK_CATEGORIES:
+                continue
+            fname = asset.get("original_file_name")
+            if not (is_raw_filename(fname) or is_jpeg_filename(fname)):
+                continue
+            stem = filename_stem_key(fname)
+            if stem:
+                by_stem.setdefault(stem, []).append(asset)
+        for bucket in by_stem.values():
+            raws = [a for a in bucket if is_raw_filename(a.get("original_file_name"))]
+            jpegs = [a for a in bucket if is_jpeg_filename(a.get("original_file_name"))]
+            if not raws or not jpegs:
+                continue
+            for raw_a in raws:
+                raw_id = str(raw_a["id"])
+                ts_r = _parse_timestamp_seconds(raw_a.get("file_created_at") or raw_a.get("created_at"))
+                dir_r = _normalized_parent_dir(raw_a.get("original_path"))
+                emb_r = raw_a.get("clip_embedding")
+                for jpg_a in jpegs:
+                    jpg_id = str(jpg_a["id"])
+                    if dsu.find(raw_id) == dsu.find(jpg_id):
+                        continue
+                    ts_j = _parse_timestamp_seconds(jpg_a.get("file_created_at") or jpg_a.get("created_at"))
+                    if ts_r is not None and ts_j is not None:
+                        matches = abs(ts_r - ts_j) <= pair_window
+                    else:
+                        dir_j = _normalized_parent_dir(jpg_a.get("original_path"))
+                        sim = _cosine_similarity(emb_r, jpg_a.get("clip_embedding"))
+                        matches = (bool(dir_r) and dir_r == dir_j) or (
+                            sim is not None and sim >= clip_threshold
+                        )
+                    if matches:
+                        dsu.union(raw_id, jpg_id)
+                        raw_jpeg_edges.update((raw_id, jpg_id))
+
     components: dict[str, list[dict[str, Any]]] = {}
     for asset_id, asset in by_id.items():
         root = dsu.find(asset_id)
@@ -145,10 +225,14 @@ def cluster_and_rank_bursts(
         sorted_ids = sorted(str(m["id"]) for m in members)
         has_dup = any(aid in dup_edges for aid in sorted_ids)
         has_ts = any(aid in ts_edges for aid in sorted_ids)
-        if has_dup and has_ts:
+        has_raw_jpeg = any(aid in raw_jpeg_edges for aid in sorted_ids)
+        edge_kinds = int(has_dup) + int(has_ts) + int(has_raw_jpeg)
+        if edge_kinds > 1:
             source = "merged"
         elif has_dup:
             source = "immich_duplicate"
+        elif has_raw_jpeg:
+            source = "raw_jpeg_pair"
         else:
             source = "timestamp_clip"
 
@@ -161,7 +245,7 @@ def cluster_and_rank_bursts(
         else:
             group_id = _stable_burst_id(sorted_ids)
 
-        ranked = rank_burst_members(members)
+        ranked = rank_burst_members(members, raw_jpeg_preference=pref)
         groups.append(
             BurstGroupRecord(
                 group_id=group_id,
@@ -261,8 +345,17 @@ def summarize_member_eyes(
     }
 
 
-def rank_burst_members(members: list[dict[str, Any]]) -> list[BurstMemberRecord]:
-    """Score and rank burst candidates by sharpness and worst-person eyes-open quality."""
+def rank_burst_members(
+    members: list[dict[str, Any]],
+    *,
+    raw_jpeg_preference: str = "auto",
+) -> list[BurstMemberRecord]:
+    """Score and rank burst candidates by sharpness, worst-person eyes-open, and optional RAW/JPEG preference."""
+    pref = raw_jpeg_preference.strip().lower()
+    if pref not in VALID_RAW_JPEG_PREFERENCES:
+        raise ValueError(
+            f"Unsupported raw_jpeg_preference {raw_jpeg_preference!r}. Must be one of {sorted(VALID_RAW_JPEG_PREFERENCES)}."
+        )
     max_subj = max((float(m.get("sharpness_subject") or 0.0) for m in members), default=0.0)
     max_subj = max(max_subj, 1.0)
     max_pixels = max(
@@ -328,6 +421,20 @@ def rank_burst_members(members: list[dict[str, Any]]) -> list[BurstMemberRecord]
         scored_rows.append((round(score, 4), aid, m, eye_info))
 
     scored_rows.sort(key=lambda item: (-item[0], item[1]))
+    pref_reason: str | None = None
+    if pref in ("raw", "jpeg"):
+        raw_rows = [row for row in scored_rows if is_raw_filename(row[2].get("original_file_name"))]
+        jpeg_rows = [row for row in scored_rows if is_jpeg_filename(row[2].get("original_file_name"))]
+        if raw_rows and jpeg_rows:
+            if pref == "raw":
+                non_raw = [row for row in scored_rows if not is_raw_filename(row[2].get("original_file_name"))]
+                scored_rows = [*raw_rows, *non_raw]
+                pref_reason = "Preferred RAW primary (--prefer-raw)"
+            else:
+                non_jpeg = [row for row in scored_rows if not is_jpeg_filename(row[2].get("original_file_name"))]
+                scored_rows = [*jpeg_rows, *non_jpeg]
+                pref_reason = "Preferred JPEG primary (--prefer-jpeg)"
+
     winner_subj = float(scored_rows[0][2].get("sharpness_subject") or 0.0)
     winner_pixels = int(scored_rows[0][2].get("width") or 0) * int(
         scored_rows[0][2].get("height") or 0
@@ -342,6 +449,8 @@ def rank_burst_members(members: list[dict[str, Any]]) -> list[BurstMemberRecord]
             winner_pixels=winner_pixels,
             eye_info=eye_info,
         )
+        if rank == 1 and pref_reason:
+            reasons.append(pref_reason)
         ranked.append(
             BurstMemberRecord(
                 asset_id=asset_id,

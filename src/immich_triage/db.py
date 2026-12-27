@@ -219,6 +219,17 @@ _ACTIVE_BURST_FILTER_SQL = (
 )
 
 
+_LATEST_LIVE_ARCHIVE_CLAUSE = (
+    "NOT EXISTS ("
+    "SELECT 1 FROM triage_actions t2 "
+    "WHERE t2.asset_id = t.asset_id "
+    "AND t2.dry_run = 0 "
+    "AND t2.action IN ('restore', 'archive', 'trash') "
+    "AND t2.id > t.id"
+    ")"
+)
+
+
 class TriageDB:
     """Async SQLite repository backing incremental scans and interactive triage."""
 
@@ -874,8 +885,9 @@ class TriageDB:
         placeholders = ",".join("?" for _ in clean)
         cur = await self.conn.execute(
             f"""
-            SELECT id, original_file_name, original_path, visibility,
-                   live_photo_video_id, stack_id, stack_primary_id, stack_asset_count
+            SELECT id, original_file_name, original_path, visibility, is_favorite,
+                   live_photo_video_id, stack_id, stack_primary_id, stack_asset_count,
+                   raw_meta_json
             FROM assets
             WHERE {column} IN ({placeholders})
             """,
@@ -1028,27 +1040,144 @@ class TriageDB:
         if commit:
             await self.conn.commit()
 
-    async def get_latest_undoable_batch(self) -> tuple[str, list[str]] | None:
-        """Return (executed_at, asset_ids) for the most recent live archive batch still archived."""
-        row = await (
+    async def update_asset_favorite(
+        self, asset_id: str, is_favorite: bool, *, commit: bool = True
+    ) -> None:
+        cleaned = asset_id.strip()
+        if not cleaned:
+            return
+        await self.conn.execute(
+            "UPDATE assets SET is_favorite = ? WHERE id = ?",
+            (1 if is_favorite else 0, cleaned),
+        )
+        if commit:
+            await self.conn.commit()
+
+    async def find_burst_winners_for_losers(self, asset_ids: list[str]) -> list[dict[str, Any]]:
+        """Map target loser asset IDs to active burst groups whose winner is not being culled."""
+        clean = list(dict.fromkeys(str(aid).strip() for aid in asset_ids if str(aid).strip()))
+        if not clean:
+            return []
+        target_set = set(clean)
+        placeholders = ",".join("?" for _ in clean)
+        cur = await self.conn.execute(
+            f"""
+            SELECT g.group_id, g.winner_asset_id, m.asset_id, m.rank, w.visibility AS winner_visibility
+            FROM burst_members m
+            JOIN burst_groups g ON g.group_id = m.group_id
+            LEFT JOIN assets w ON w.id = g.winner_asset_id
+            WHERE g.dismissed = 0
+              AND m.is_winner = 0
+              AND m.asset_id IN ({placeholders})
+            ORDER BY g.group_id ASC, m.rank ASC, m.asset_id ASC
+            """,
+            clean,
+        )
+        by_group: dict[str, dict[str, Any]] = {}
+        for row in await cur.fetchall():
+            winner_id = str(row["winner_asset_id"] or "").strip()
+            if not winner_id or winner_id in target_set:
+                continue
+            winner_vis = row["winner_visibility"]
+            if winner_vis is not None and str(winner_vis) != "timeline":
+                continue
+            gid = str(row["group_id"])
+            entry = by_group.setdefault(
+                gid,
+                {
+                    "group_id": gid,
+                    "winner_asset_id": winner_id,
+                    "loser_asset_ids": [],
+                    "loser_ranks": {},
+                },
+            )
+            aid = str(row["asset_id"])
+            if aid not in entry["loser_asset_ids"]:
+                entry["loser_asset_ids"].append(aid)
+                entry["loser_ranks"][aid] = int(row["rank"])
+        return list(by_group.values())
+
+    async def get_burst_group_members(self, group_id: str) -> dict[str, Any] | None:
+        """Return winner and ordered active loser IDs for one burst group."""
+        grp_row = await (
             await self.conn.execute(
                 """
-                SELECT t.executed_at
-                FROM triage_actions t
-                JOIN assets a ON a.id = t.asset_id
-                WHERE t.action = 'archive'
-                  AND t.dry_run = 0
-                  AND a.visibility = 'archive'
-                ORDER BY t.executed_at DESC, t.id DESC
-                LIMIT 1
-                """
+                SELECT g.group_id, g.winner_asset_id, g.dismissed, w.visibility AS winner_visibility
+                FROM burst_groups g
+                LEFT JOIN assets w ON w.id = g.winner_asset_id
+                WHERE g.group_id = ?
+                """,
+                (group_id,),
             )
         ).fetchone()
-        if row is None:
+        if grp_row is None:
             return None
-        batch_ts = str(row["executed_at"])
+        winner_id = str(grp_row["winner_asset_id"] or "").strip()
+        winner_vis = grp_row["winner_visibility"]
+        # Match find_burst_winners_for_losers: dismissed bursts or non-timeline winners never merge.
+        if bool(grp_row["dismissed"]) or (winner_vis is not None and str(winner_vis) != "timeline"):
+            return {
+                "group_id": str(grp_row["group_id"]),
+                "winner_asset_id": winner_id,
+                "loser_asset_ids": [],
+                "loser_ranks": {},
+            }
         cur = await self.conn.execute(
             """
+            SELECT m.asset_id, m.rank, m.is_winner, a.visibility
+            FROM burst_members m
+            JOIN assets a ON a.id = m.asset_id
+            WHERE m.group_id = ?
+            ORDER BY m.rank ASC, m.asset_id ASC
+            """,
+            (group_id,),
+        )
+        loser_ids: list[str] = []
+        loser_ranks: dict[str, int] = {}
+        for row in await cur.fetchall():
+            aid = str(row["asset_id"])
+            if aid == winner_id or bool(row["is_winner"]):
+                continue
+            if str(row["visibility"]) != "timeline":
+                continue
+            loser_ids.append(aid)
+            loser_ranks[aid] = int(row["rank"])
+        return {
+            "group_id": str(grp_row["group_id"]),
+            "winner_asset_id": winner_id,
+            "loser_asset_ids": loser_ids,
+            "loser_ranks": loser_ranks,
+        }
+
+    async def get_latest_undoable_batch(
+        self, *, executed_at: str | None = None
+    ) -> tuple[str, list[str]] | None:
+        """Return (executed_at, asset_ids) for the most recent (or specified) live archive batch still archived."""
+        if executed_at is not None:
+            batch_ts = executed_at.strip()
+            if not batch_ts:
+                return None
+        else:
+            row = await (
+                await self.conn.execute(
+                    f"""
+                    SELECT t.executed_at
+                    FROM triage_actions t
+                    JOIN assets a ON a.id = t.asset_id
+                    WHERE t.action = 'archive'
+                      AND t.dry_run = 0
+                      AND a.visibility = 'archive'
+                      AND {_LATEST_LIVE_ARCHIVE_CLAUSE}
+                    ORDER BY t.executed_at DESC, t.id DESC
+                    LIMIT 1
+                    """
+                )
+            ).fetchone()
+            if row is None:
+                return None
+            batch_ts = str(row["executed_at"])
+        cur = await self.conn.execute(
+            f"""
             SELECT DISTINCT t.asset_id
             FROM triage_actions t
             JOIN assets a ON a.id = t.asset_id
@@ -1056,6 +1185,7 @@ class TriageDB:
               AND t.dry_run = 0
               AND t.executed_at = ?
               AND a.visibility = 'archive'
+              AND {_LATEST_LIVE_ARCHIVE_CLAUSE}
             ORDER BY t.id ASC
             """,
             (batch_ts,),
@@ -1063,8 +1193,7 @@ class TriageDB:
         asset_ids = [str(r["asset_id"]) for r in await cur.fetchall()]
         return (batch_ts, asset_ids) if asset_ids else None
 
-    async def get_latest_undoable_stack_batch(self) -> tuple[str, list[str], list[str]] | None:
-        """Return (executed_at, stack_ids, asset_ids) for the most recent live stack batch still active."""
+    async def _compute_undone_stack_watermarks(self) -> tuple[dict[str, int], list[Any]]:
         unstack_cur = await self.conn.execute(
             """
             SELECT id, details_json
@@ -1098,7 +1227,7 @@ class TriageDB:
             ORDER BY t.executed_at DESC, t.id DESC
             """
         )
-        rows = await stack_cur.fetchall()
+        rows = list(await stack_cur.fetchall())
         for srow in rows:
             s_row_id = int(srow["id"])
             try:
@@ -1110,6 +1239,16 @@ class TriageDB:
                 sup = str(sup_sid).strip()
                 if sup and sup != own_sid:
                     undone_after[sup] = max(undone_after.get(sup, 0), s_row_id)
+        return undone_after, rows
+
+    async def get_latest_undoable_stack_batch(
+        self, *, executed_at: str | None = None
+    ) -> tuple[str, list[str], list[str]] | None:
+        """Return (executed_at, stack_ids, asset_ids) for the most recent (or specified) live stack batch."""
+        undone_after, rows = await self._compute_undone_stack_watermarks()
+        requested_ts = executed_at.strip() if executed_at is not None else None
+        if executed_at is not None and not requested_ts:
+            return None
 
         target_ts: str | None = None
         batch_stack_ids: list[str] = []
@@ -1119,7 +1258,10 @@ class TriageDB:
 
         for row in rows:
             ts = str(row["executed_at"])
-            if target_ts is not None and ts != target_ts:
+            if requested_ts is not None:
+                if ts != requested_ts:
+                    continue
+            elif target_ts is not None and ts != target_ts:
                 break
             try:
                 details = json.loads(row["details_json"] or "{}")
@@ -1150,6 +1292,147 @@ class TriageDB:
         if target_ts is None or not batch_stack_ids:
             return None
         return target_ts, batch_stack_ids, batch_asset_ids
+
+    async def list_action_batches(self, *, limit: int = 40) -> list[dict[str, Any]]:
+        """List recent triage_actions batches with metadata-merge audit details and rollback status."""
+        undone_after, _stack_rows = await self._compute_undone_stack_watermarks()
+        cur = await self.conn.execute(
+            f"""
+            WITH recent_batches AS (
+                SELECT executed_at, action, dry_run, MAX(id) AS max_id
+                FROM triage_actions
+                GROUP BY executed_at, action, dry_run
+                ORDER BY executed_at DESC, max_id DESC
+                LIMIT ?
+            )
+            SELECT t.id, t.asset_id, t.action, t.album_id, t.dry_run, t.executed_at, t.details_json,
+                   a.original_file_name, a.visibility, a.stack_id AS current_stack_id, a.last_scanned_at,
+                   CASE
+                     WHEN t.action = 'archive' AND t.dry_run = 0 AND a.visibility = 'archive'
+                          AND {_LATEST_LIVE_ARCHIVE_CLAUSE}
+                     THEN 1 ELSE 0
+                   END AS archive_undoable
+            FROM triage_actions t
+            JOIN recent_batches rb
+              ON rb.executed_at = t.executed_at
+             AND rb.action = t.action
+             AND rb.dry_run = t.dry_run
+            LEFT JOIN assets a ON a.id = t.asset_id
+            ORDER BY rb.executed_at DESC, rb.max_id DESC, t.id ASC
+            """,
+            (max(1, limit),),
+        )
+        rows = await cur.fetchall()
+        batches: dict[tuple[str, str, int], dict[str, Any]] = {}
+        for row in rows:
+            key = (str(row["executed_at"]), str(row["action"]), int(row["dry_run"]))
+            if key not in batches:
+                batches[key] = {
+                    "batch_id": f"{key[0]}|{key[1]}|{key[2]}",
+                    "executed_at": key[0],
+                    "action": key[1],
+                    "dry_run": bool(key[2]),
+                    "album_id": row["album_id"],
+                    "album_name": None,
+                    "asset_ids": [],
+                    "sample_files": [],
+                    "stack_ids": [],
+                    "metadata_merges": [],
+                    "_merge_keys": set(),
+                    "_active_archive": False,
+                    "_active_stack": False,
+                }
+            b = batches[key]
+            aid = str(row["asset_id"])
+            if aid not in b["asset_ids"]:
+                b["asset_ids"].append(aid)
+                fname = str(row["original_file_name"] or "").strip()
+                if fname and len(b["sample_files"]) < 5:
+                    b["sample_files"].append(fname)
+
+            try:
+                details = json.loads(row["details_json"] or "{}")
+                if not isinstance(details, dict):
+                    details = {}
+            except ValueError:
+                details = {}
+
+            if not b["album_name"] and details.get("album_name"):
+                b["album_name"] = str(details["album_name"])
+
+            if bool(row["archive_undoable"]):
+                b["_active_archive"] = True
+
+            if key[1] == "stack" and key[2] == 0:
+                sid = str(details.get("stack_id") or "").strip()
+                if sid:
+                    if sid not in b["stack_ids"]:
+                        b["stack_ids"].append(sid)
+                    row_id = int(row["id"])
+                    last_scanned = row["last_scanned_at"]
+                    cur_sid = row["current_stack_id"]
+                    still_live = undone_after.get(sid, 0) <= row_id and not (
+                        last_scanned and str(last_scanned) > key[0] and cur_sid != sid
+                    )
+                    if still_live:
+                        b["_active_stack"] = True
+
+            merge_raw = details.get("metadata_merge") if isinstance(details.get("metadata_merge"), dict) else None
+            if merge_raw is None and details.get("winner_asset_id"):
+                merge_raw = details
+            if merge_raw is not None:
+                win_id = str(merge_raw.get("winner_asset_id") or "").strip()
+                has_any_merge = bool(
+                    merge_raw.get("promoted_favorite")
+                    or merge_raw.get("album_ids")
+                    or merge_raw.get("tag_ids")
+                    or merge_raw.get("copied_description") is not None
+                    or merge_raw.get("copied_rating") is not None
+                    or (
+                        merge_raw.get("copied_latitude") is not None
+                        and merge_raw.get("copied_longitude") is not None
+                    )
+                )
+                if win_id and has_any_merge and win_id not in b["_merge_keys"]:
+                    b["_merge_keys"].add(win_id)
+                    b["metadata_merges"].append(
+                        {
+                            "winner_asset_id": win_id,
+                            "promoted_favorite": bool(merge_raw.get("promoted_favorite")),
+                            "album_ids": list(merge_raw.get("album_ids") or []),
+                            "album_names": list(merge_raw.get("album_names") or []),
+                            "tag_ids": list(merge_raw.get("tag_ids") or []),
+                            "tag_names": list(merge_raw.get("tag_names") or []),
+                            "copied_description": merge_raw.get("copied_description"),
+                            "copied_rating": merge_raw.get("copied_rating"),
+                            "copied_latitude": merge_raw.get("copied_latitude"),
+                            "copied_longitude": merge_raw.get("copied_longitude"),
+                        }
+                    )
+
+        output: list[dict[str, Any]] = []
+        for b in batches.values():
+            can_undo = (not b["dry_run"]) and (
+                (b["action"] == "archive" and b["_active_archive"])
+                or (b["action"] == "stack" and b["_active_stack"])
+            )
+            output.append(
+                {
+                    "batch_id": b["batch_id"],
+                    "executed_at": b["executed_at"],
+                    "action": b["action"],
+                    "dry_run": b["dry_run"],
+                    "asset_count": len(b["asset_ids"]),
+                    "asset_ids": b["asset_ids"],
+                    "sample_files": b["sample_files"],
+                    "album_id": b["album_id"],
+                    "album_name": b["album_name"],
+                    "stack_ids": b["stack_ids"],
+                    "metadata_merges": b["metadata_merges"],
+                    "can_undo": can_undo,
+                }
+            )
+        return output
 
     async def record_scan_run(
         self,

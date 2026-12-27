@@ -413,7 +413,7 @@ async def test_ui_keyboard_workflows_with_playwright(tmp_path: Path) -> None:
 
             # Press '2' to override winner to second card; verify PICKED/RANK badges
             page.keyboard.press("2")
-            page.wait_for_timeout(300)
+            page.locator("#burst-grid .card").nth(1).get_by_text("KEEP (PICKED)").wait_for(timeout=5000)
             card0_text = page.locator("#burst-grid .card").nth(0).inner_text()
             card1_text = page.locator("#burst-grid .card").nth(1).inner_text()
             assert "RANK #1" in card0_text and "LOSER #1" not in card0_text
@@ -423,7 +423,7 @@ async def test_ui_keyboard_workflows_with_playwright(tmp_path: Path) -> None:
             stack_btn = page.get_by_role("button", name="Stack group (KEEP #1 on top)")
             assert stack_btn.is_visible()
             stack_btn.click()
-            page.wait_for_timeout(350)
+            page.locator("#burst-grid .card").nth(1).get_by_text("STACK PRIMARY").wait_for(timeout=5000)
             assert "STACKED" in page.locator("#toast-announcer").inner_text()
             assert len(mock_state.stacks) == 1
             only_stack = next(iter(mock_state.stacks.values()))
@@ -437,7 +437,10 @@ async def test_ui_keyboard_workflows_with_playwright(tmp_path: Path) -> None:
 
             # Click "Undo Stack" in UI -> deletes stack on Immich and clears stack badges
             page.click("#btn-undo")
-            page.wait_for_timeout(350)
+            page.wait_for_function(
+                "() => document.querySelector('#stat-stacked')?.textContent === '0'",
+                timeout=5000,
+            )
             assert "UNDO" in page.locator("#toast-announcer").inner_text()
             assert len(mock_state.stacks) == 0
             assert page.locator("#stat-stacked").inner_text() == "0"
@@ -446,14 +449,23 @@ async def test_ui_keyboard_workflows_with_playwright(tmp_path: Path) -> None:
 
             # Re-stack so Live Photo + Stack warning in trash dialog can be verified, then override winner -> Re-stack state
             stack_btn.click()
-            page.wait_for_timeout(350)
+            page.wait_for_function(
+                "() => document.querySelector('#btn-burst-stack')?.textContent === 'Stacked (KEEP #1 on top)'",
+                timeout=5000,
+            )
             assert len(mock_state.stacks) == 1
             page.keyboard.press("1")
-            page.wait_for_timeout(250)
+            page.wait_for_function(
+                "() => document.querySelector('#btn-burst-stack')?.textContent === 'Re-stack group (KEEP #1 on top)'",
+                timeout=5000,
+            )
             assert page.locator("#btn-burst-stack").inner_text() == "Re-stack group (KEEP #1 on top)"
             assert page.locator("#btn-burst-stack").is_disabled() is False
             page.keyboard.press("2")
-            page.wait_for_timeout(250)
+            page.wait_for_function(
+                "() => document.querySelector('#btn-burst-stack')?.textContent === 'Stacked (KEEP #1 on top)'",
+                timeout=5000,
+            )
             assert page.locator("#btn-burst-stack").inner_text() == "Stacked (KEEP #1 on top)"
 
             # Opening trash dialog with the Live Photo selected must surface Live Photo & stack warnings
@@ -467,7 +479,10 @@ async def test_ui_keyboard_workflows_with_playwright(tmp_path: Path) -> None:
 
             # Press 'Q' to stage selected loser into Triage: Review album
             page.keyboard.press("q")
-            page.wait_for_timeout(300)
+            page.wait_for_function(
+                "() => (document.querySelector('#toast-announcer')?.textContent || '').includes('QUARANTINE')",
+                timeout=5000,
+            )
             assert "QUARANTINE" in page.locator("#toast-announcer").inner_text()
 
             # Switch to Junk Quarantine tab, select all (3 junk items), then switch filter -> hidden selections clear

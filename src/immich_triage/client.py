@@ -1,8 +1,9 @@
-"""Typed async Immich REST API v2/v3 client with bounded concurrency and retry handling."""
+"""Typed async Immich REST API v2/v3/v4+ client with bounded concurrency and retry handling."""
 
 from __future__ import annotations
 
 import asyncio
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -24,7 +25,18 @@ class ImmichConnectionError(ImmichError):
 
 
 class ImmichAuthError(ImmichError):
-    """Raised on 401/403 authentication or missing API key permissions."""
+    """Raised on 401 authentication failure or 403 missing API key permissions."""
+
+    def __init__(self, message: str, *, status_code: int = 401) -> None:
+        self.status_code = status_code
+        super().__init__(message)
+
+
+class ImmichPermissionError(ImmichAuthError):
+    """Raised on HTTP 403 when the API key is valid but lacks a required scope."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, status_code=403)
 
 
 class ImmichRateLimitError(ImmichError):
@@ -36,6 +48,7 @@ class ImmichApiError(ImmichError):
 
     def __init__(self, status_code: int, message: str) -> None:
         self.status_code = status_code
+        self.message = message
         super().__init__(f"Immich API error ({status_code}): {message}")
 
 
@@ -55,11 +68,18 @@ class ExifInfo:
     exif_image_height: int | None = None
     file_size_in_bytes: int | None = None
     description: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    rating: int | None = None
 
     @classmethod
     def from_api(cls, payload: dict[str, Any] | None) -> ExifInfo:
         if not isinstance(payload, dict):
             return cls()
+        lat = _as_valid_coord(payload.get("latitude"), limit=90.0)
+        lon = _as_valid_coord(payload.get("longitude"), limit=180.0)
+        if lat is None or lon is None:
+            lat = lon = None
         return cls(
             make=payload.get("make"),
             model=payload.get("model"),
@@ -73,6 +93,9 @@ class ExifInfo:
             exif_image_height=_as_int(payload.get("exifImageHeight")),
             file_size_in_bytes=_as_int(payload.get("fileSizeInByte")),
             description=payload.get("description"),
+            latitude=lat,
+            longitude=lon,
+            rating=_as_valid_rating(payload.get("rating")),
         )
 
 
@@ -100,7 +123,37 @@ class ImmichAsset:
     stack_primary_id: str | None = None
     stack_asset_count: int | None = None
     exif_info: ExifInfo = field(default_factory=ExifInfo)
+    tags: list[dict[str, Any]] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def tag_ids(self) -> list[str]:
+        return list(
+            dict.fromkeys(
+                str(t["id"]).strip()
+                for t in self.tags
+                if isinstance(t, dict) and str(t.get("id") or "").strip()
+            )
+        )
+
+    @property
+    def description(self) -> str | None:
+        raw_desc = self.exif_info.description
+        if isinstance(raw_desc, str) and raw_desc.strip():
+            return raw_desc
+        return None
+
+    @property
+    def rating(self) -> int | None:
+        return self.exif_info.rating
+
+    @property
+    def latitude(self) -> float | None:
+        return self.exif_info.latitude
+
+    @property
+    def longitude(self) -> float | None:
+        return self.exif_info.longitude
 
     @classmethod
     def from_api(cls, payload: dict[str, Any]) -> ImmichAsset:
@@ -128,6 +181,13 @@ class ImmichAsset:
         if stack_primary_id is None and payload.get("stackParentId"):
             stack_primary_id = str(payload["stackParentId"]).strip() or None
 
+        raw_tags = payload.get("tags")
+        tags = (
+            [item for item in raw_tags if isinstance(item, dict) and item.get("id")]
+            if isinstance(raw_tags, list)
+            else []
+        )
+
         return cls(
             id=str(payload["id"]),
             type=str(payload.get("type") or "OTHER").upper(),
@@ -145,7 +205,7 @@ class ImmichAsset:
             visibility=visibility,
             is_archived=bool(payload.get("isArchived") or visibility == "archive"),
             is_favorite=bool(payload.get("isFavorite", False)),
-            is_trashed=bool(payload.get("isTrashed", False)),
+            is_trashed=bool(payload.get("isTrashed", False) or payload.get("trashedAt")),
             duplicate_id=payload.get("duplicateId"),
             checksum=payload.get("checksum"),
             width=width,
@@ -155,6 +215,7 @@ class ImmichAsset:
             stack_primary_id=stack_primary_id,
             stack_asset_count=stack_asset_count,
             exif_info=exif,
+            tags=tags,
             raw=payload,
         )
 
@@ -211,6 +272,21 @@ def _as_float(value: Any) -> float | None:
     return _as_number(value, float)
 
 
+def _as_valid_coord(value: Any, *, limit: float) -> float | None:
+    num = _as_float(value)
+    if num is None or not math.isfinite(num) or abs(num) > limit:
+        return None
+    return num
+
+
+def _as_valid_rating(value: Any) -> int | None:
+    """Parse Immich v3/v4 asset rating: [1..5] (starred), -1 (rejected), or None (0 is invalid)."""
+    num = _as_int(value)
+    if num is None or num == 0 or num < -1 or num > 5:
+        return None
+    return num
+
+
 def _extract_error_message(response: httpx.Response) -> str:
     try:
         data = response.json()
@@ -231,7 +307,7 @@ def _chunked(items: list[str], size: int = 500) -> list[list[str]]:
 
 
 class ImmichClient:
-    """Async REST client targeting Immich API v2 and v3.x."""
+    """Async REST client targeting Immich API v4.0+ with v2/v3 compatibility."""
 
     def __init__(
         self,
@@ -251,6 +327,8 @@ class ImmichClient:
         self._max_retries = max(0, max_retries)
         self._known_live_photo_video_ids: set[str] = set()
         self._asset_update_method: str = "PATCH"
+        self._single_asset_update_method: str = "PATCH"
+        self._search_schema_mode: str | None = None
         self._client = httpx.AsyncClient(
             base_url=self.api_base,
             headers={
@@ -261,6 +339,11 @@ class ImmichClient:
             follow_redirects=True,
             transport=transport,
         )
+
+    @property
+    def search_schema_mode(self) -> str:
+        """Detected /search/metadata schema mode ('v4_filter', 'legacy_flat', or 'unknown')."""
+        return self._search_schema_mode or "unknown"
 
     async def __aenter__(self) -> ImmichClient:
         return self
@@ -303,12 +386,20 @@ class ImmichClient:
                     f"Could not connect to Immich at {self.api_base}: {exc}"
                 ) from exc
 
-            if response.status_code in (401, 403):
+            if response.status_code == 401:
                 detail = _extract_error_message(response)
                 raise ImmichAuthError(
-                    f"Immich rejected the API key ({response.status_code}) on {method} {path}: {detail}. "
-                    "Verify X-Api-Key permissions (asset.read, asset.update, asset.view, "
-                    "duplicate.read, album.create, albumAsset.create, stack.read, stack.create, stack.delete)."
+                    f"Immich authentication failed (HTTP 401) on {method} {path}: {detail}. "
+                    "The API key is invalid or revoked; verify IMMICH_API_KEY.",
+                    status_code=401,
+                )
+
+            if response.status_code == 403:
+                detail = _extract_error_message(response)
+                raise ImmichPermissionError(
+                    f"Immich API key lacks required permission (HTTP 403) on {method} {path}: {detail}. "
+                    "The key is valid, but missing required scopes (e.g. asset.read, asset.update, "
+                    "album.read, albumAsset.create, tag.read, tag.asset, stack.create)."
                 )
 
             if response.status_code == 429:
@@ -346,9 +437,31 @@ class ImmichClient:
                 return _parse_json_dict(resp, "/server/about")
             raise
 
+    async def get_server_features(self) -> dict[str, Any]:
+        """Fetch server feature flags via GET /server/features, returning {} on 404/405."""
+        try:
+            resp = await self._request("GET", "/server/features")
+            return _parse_json_dict(resp, "/server/features")
+        except ImmichApiError as exc:
+            if exc.status_code in (404, 405):
+                return {}
+            raise
+
     async def get_my_user(self) -> dict[str, Any]:
         resp = await self._request("GET", "/users/me")
         return _parse_json_dict(resp, "/users/me")
+
+    async def probe_search_schema(self) -> str:
+        """Issue a minimal 1-item search to detect whether the server uses v4 filter or legacy flat schema."""
+        await self._search_metadata_paginated(
+            flat_fields={},
+            filter_fields={},
+            limit=1,
+            page_size=1,
+            with_exif=False,
+            include_archived=False,
+        )
+        return self.search_schema_mode
 
     async def _search_metadata_paginated(
         self,
@@ -361,9 +474,9 @@ class ImmichClient:
         include_archived: bool = False,
         with_stacked: bool = False,
     ) -> list[ImmichAsset]:
-        """Paginate POST /search/metadata across both v2 flat and v3.2+ filter schemas."""
+        """Paginate POST /search/metadata preferring v4 structured filter + cursor, falling back to legacy flat on page-1 400."""
         collected: list[ImmichAsset] = []
-        use_filter_schema = False
+        use_filter_schema = True
         page = 1
         cursor: str | None = None
         seen_tokens: set[str] = set()
@@ -371,9 +484,13 @@ class ImmichClient:
 
         while True:
             if use_filter_schema:
-                filter_obj: dict[str, Any] = {"type": {"eq": "IMAGE"}, **filter_fields}
-                if not include_archived:
-                    filter_obj["visibility"] = {"eq": "timeline"}
+                # Immich v4.0.1 searchAssetBuilder omits implicit trashed/locked guards, so set them explicitly.
+                filter_obj: dict[str, Any] = {
+                    "type": {"eq": "IMAGE"},
+                    "trashedAt": {"eq": None},
+                    "visibility": {"ne": "locked"} if include_archived else {"eq": "timeline"},
+                    **filter_fields,
+                }
                 payload: dict[str, Any] = {
                     "filter": filter_obj,
                     "withExif": with_exif,
@@ -399,9 +516,10 @@ class ImmichClient:
             try:
                 resp = await self._request("POST", "/search/metadata", json=payload)
             except ImmichApiError as exc:
-                # Immich v3.2+ may reject deprecated flat fields (page/type/visibility/albumIds) with 400.
-                if not use_filter_schema and exc.status_code == 400:
-                    use_filter_schema = True
+                # Legacy v2/early-v3 servers reject structured `filter` with 400; fall back only on page 1.
+                if use_filter_schema and cursor is None and page == 1 and exc.status_code == 400:
+                    use_filter_schema = False
+                    page = 1
                     cursor = None
                     collected.clear()
                     seen_tokens.clear()
@@ -415,6 +533,29 @@ class ImmichClient:
                     502, "Unexpected /search/metadata payload: missing 'assets' object."
                 )
 
+            next_cursor = assets_block.get("nextCursor")
+            raw_next_page = assets_block.get("nextPage")
+            next_page = _as_int(raw_next_page) if raw_next_page not in (None, "") else None
+
+            # If a legacy server silently ignored unknown `filter` instead of 400ing and returned
+            # legacy offset pagination (`nextPage` without `nextCursor`, even on a single page
+            # where `nextPage` is null), discard the unfiltered items and re-run page 1 flat.
+            is_legacy_shape = (next_page is not None and not next_cursor) or (
+                "nextPage" in assets_block and "nextCursor" not in assets_block
+            )
+            if use_filter_schema and cursor is None and page == 1 and is_legacy_shape:
+                self._search_schema_mode = "legacy_flat"
+                use_filter_schema = False
+                page = 1
+                collected.clear()
+                seen_tokens.clear()
+                continue
+
+            if use_filter_schema:
+                self._search_schema_mode = "v4_filter"
+            else:
+                self._search_schema_mode = "legacy_flat"
+
             raw_items = assets_block.get("items") or []
             if not raw_items:
                 break
@@ -427,8 +568,6 @@ class ImmichClient:
                 if limit is not None and len(collected) >= limit:
                     return collected[:limit]
 
-            next_cursor = assets_block.get("nextCursor")
-            next_page = assets_block.get("nextPage")
             if next_cursor:
                 token = f"c:{next_cursor}"
                 if token in seen_tokens:
@@ -436,12 +575,13 @@ class ImmichClient:
                 seen_tokens.add(token)
                 cursor = str(next_cursor)
                 use_filter_schema = True
-            elif next_page is not None:
+            elif next_page is not None and next_page > 0:
                 token = f"p:{next_page}"
                 if token in seen_tokens:
                     break
                 seen_tokens.add(token)
-                page = int(next_page)
+                page = next_page
+                use_filter_schema = False
             else:
                 break
 
@@ -561,8 +701,128 @@ class ImmichClient:
         await asyncio.gather(*(_one(aid) for aid in asset_ids))
         return results
 
-    async def list_albums(self) -> list[AlbumInfo]:
-        resp = await self._request("GET", "/albums")
+    async def get_asset(self, asset_id: str) -> ImmichAsset:
+        """Fetch full asset metadata (including tags, exifInfo.description, isFavorite) via GET /assets/{id}."""
+        cleaned = asset_id.strip()
+        if not cleaned:
+            raise ValueError("asset_id must not be empty.")
+        resp = await self._request("GET", f"/assets/{cleaned}")
+        data = _parse_json_dict(resp, f"GET /assets/{cleaned}")
+        asset = ImmichAsset.from_api(data)
+        if asset.live_photo_video_id:
+            self._known_live_photo_video_ids.add(asset.live_photo_video_id)
+        return asset
+
+    async def patch_asset(self, asset_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Update one asset via PATCH /assets/{id}, falling back to PUT only on 405 or 404 'Cannot PATCH'."""
+        cleaned = asset_id.strip()
+        if not cleaned:
+            raise ValueError("asset_id must not be empty.")
+        body = dict(payload)
+        if "description" in body and isinstance(body["description"], str) and not body["description"].strip():
+            # Immich v4 deprecates empty strings in favor of null for cleared descriptions.
+            body["description"] = None
+        if "rating" in body and body["rating"] == 0:
+            # Immich v3/v4 rejects rating=0; null clears rating.
+            body["rating"] = None
+
+        path = f"/assets/{cleaned}"
+        try:
+            resp = await self._request(self._single_asset_update_method, path, json=body)
+        except ImmichApiError as exc:
+            can_fallback = (
+                self._single_asset_update_method == "PATCH"
+                and (
+                    exc.status_code == 405
+                    or (exc.status_code == 404 and "cannot patch" in exc.message.lower())
+                )
+            )
+            if not can_fallback:
+                raise
+            self._single_asset_update_method = "PUT"
+            resp = await self._request("PUT", path, json=body)
+
+        if not resp.content:
+            return {}
+        return _parse_json_dict(resp, f"{self._single_asset_update_method} {path}")
+
+    async def add_tags_to_asset(
+        self,
+        tag_ids: list[str],
+        asset_id: str,
+        *,
+        strict: bool = False,
+    ) -> dict[str, Any]:
+        """Attach tag_ids to asset_id via PUT /tags/{tag_id}/assets with graceful 403/404 degradation."""
+        cleaned_asset = asset_id.strip()
+        if not cleaned_asset:
+            raise ValueError("asset_id must not be empty.")
+        cleaned_tags = list(dict.fromkeys(str(tid).strip() for tid in tag_ids if str(tid).strip()))
+        if not cleaned_tags:
+            return {"attached": [], "skipped": [], "warnings": []}
+
+        attached: list[str] = []
+        skipped: list[str] = []
+        warnings: list[str] = []
+
+        for idx, tag_id in enumerate(cleaned_tags):
+            try:
+                tag_failed_error: str | None = None
+                for chunk in _chunked([cleaned_asset]):
+                    resp = await self._request("PUT", f"/tags/{tag_id}/assets", json={"ids": chunk})
+                    if resp.content:
+                        data = _parse_json_value(resp, f"PUT /tags/{tag_id}/assets")
+                        if isinstance(data, list):
+                            for entry in data:
+                                if (
+                                    isinstance(entry, dict)
+                                    and str(entry.get("id") or "") == cleaned_asset
+                                    and entry.get("success") is False
+                                    and str(entry.get("error") or "").lower() != "duplicate"
+                                ):
+                                    tag_failed_error = str(entry.get("error") or "unknown")
+                                    break
+                if tag_failed_error is not None:
+                    if strict:
+                        if tag_failed_error == "no_permission":
+                            raise ImmichPermissionError(
+                                f"Failed attaching tag {tag_id} to {cleaned_asset}: {tag_failed_error}"
+                            )
+                        raise ImmichApiError(
+                            400,
+                            f"Failed attaching tag {tag_id} to {cleaned_asset}: {tag_failed_error}",
+                        )
+                    skipped.append(tag_id)
+                    warnings.append(
+                        f"Skipped attaching tag {tag_id}: server reported '{tag_failed_error}'."
+                    )
+                else:
+                    attached.append(tag_id)
+            except ImmichPermissionError:
+                if strict:
+                    raise
+                skipped.extend(cleaned_tags[idx:])
+                warnings.append(
+                    "Skipped attaching tag(s): API key lacks tag.asset permission (HTTP 403)."
+                )
+                break
+            except ImmichApiError as exc:
+                if exc.status_code not in (404, 405, 501) or strict:
+                    raise
+                if exc.status_code in (405, 501) or "cannot put" in exc.message.lower():
+                    skipped.extend(cleaned_tags[idx:])
+                    warnings.append(
+                        f"Skipped attaching tag(s): Immich server does not expose PUT /tags/{{id}}/assets (HTTP {exc.status_code})."
+                    )
+                    break
+                skipped.append(tag_id)
+                warnings.append(f"Skipped missing tag {tag_id} (HTTP 404).")
+
+        return {"attached": attached, "skipped": skipped, "warnings": warnings}
+
+    async def list_albums(self, *, asset_id: str | None = None) -> list[AlbumInfo]:
+        params = {"assetId": asset_id.strip()} if asset_id and asset_id.strip() else None
+        resp = await self._request("GET", "/albums", params=params)
         data = _parse_json_value(resp, "/albums")
         if not isinstance(data, list):
             raise ImmichApiError(502, "Unexpected /albums response: expected a JSON array.")
@@ -576,6 +836,13 @@ class ImmichClient:
             for a in data
             if isinstance(a, dict) and "id" in a
         ]
+
+    async def list_asset_albums(self, asset_id: str) -> list[AlbumInfo]:
+        """List albums containing asset_id via GET /albums?assetId={id}."""
+        cleaned = asset_id.strip()
+        if not cleaned:
+            raise ValueError("asset_id must not be empty.")
+        return await self.list_albums(asset_id=cleaned)
 
     async def create_album(
         self,
