@@ -80,6 +80,9 @@ class TriageSettings:
     fullsize_cache_max_bytes: int = 128 * 1024 * 1024
     tier2_score_gap_threshold: float = 8.0
     best_eyes_composite: bool = False
+    preserve_metadata: bool = True
+    raw_jpeg_preference: str = "auto"
+    pair_raw_jpeg: bool = False
 
     @property
     def db_path(self) -> Path:
@@ -161,6 +164,9 @@ def resolve_settings(
     fullsize_cache_max_bytes: int | None = None,
     tier2_score_gap_threshold: float | None = None,
     best_eyes_composite: bool | None = None,
+    preserve_metadata: bool | None = None,
+    raw_jpeg_preference: str | None = None,
+    pair_raw_jpeg: bool | None = None,
 ) -> TriageSettings:
     """Resolve settings from CLI overrides, env vars, data_dir/config.json, then defaults."""
     resolved_dir = Path(data_dir).expanduser() if data_dir else default_data_dir()
@@ -280,5 +286,22 @@ def resolve_settings(
             "IMMICH_TRIAGE_BEST_EYES_COMPOSITE",
             "best_eyes_composite",
             defaults.best_eyes_composite,
+        ),
+        preserve_metadata=_pick_bool(
+            preserve_metadata,
+            "IMMICH_TRIAGE_PRESERVE_METADATA",
+            "preserve_metadata",
+            defaults.preserve_metadata,
+        ),
+        raw_jpeg_preference=(
+            raw_jpeg_preference
+            or os.environ.get("IMMICH_TRIAGE_RAW_JPEG_PREFERENCE")
+            or str(saved.get("raw_jpeg_preference") or defaults.raw_jpeg_preference)
+        ).strip().lower(),
+        pair_raw_jpeg=_pick_bool(
+            pair_raw_jpeg,
+            "IMMICH_TRIAGE_PAIR_RAW_JPEG",
+            "pair_raw_jpeg",
+            defaults.pair_raw_jpeg,
         ),
     )

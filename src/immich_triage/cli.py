@@ -171,10 +171,20 @@ def doctor(
             typer.echo(f"ONNX Fallb: UNAVAILABLE ({ort_chk.get('error')})")
         im_chk = report["checks"]["immich"]
         if im_chk.get("ok"):
+            schema_label = im_chk.get("search_schema") or "unknown"
             typer.echo(
                 f"Immich API: OK | version={im_chk.get('server_version')} | "
-                f"user={im_chk.get('user_email')} | duplicate_groups={im_chk.get('duplicate_groups')}"
+                f"schema={schema_label} | user={im_chk.get('user_email')} | "
+                f"duplicate_groups={im_chk.get('duplicate_groups')}"
             )
+            features = im_chk.get("features") or {}
+            if features:
+                feat_str = ", ".join(
+                    f"{k}={'on' if v else 'off'}" for k, v in features.items()
+                )
+                typer.echo(f"Features:   {feat_str}")
+            elif not im_chk.get("features_available"):
+                typer.echo("Features:   unavailable (GET /server/features returned 404)")
         else:
             typer.echo(f"Immich API: FAIL | {im_chk.get('error')}")
 
@@ -187,6 +197,17 @@ async def _init_db_check(db_path: Path) -> None:
         pass
 
 
+_DOCTOR_FEATURE_KEYS = (
+    "duplicateDetection",
+    "facialRecognition",
+    "search",
+    "smartSearch",
+    "sidecar",
+    "trash",
+    "ocr",
+)
+
+
 async def _check_immich(url: str, api_key: str) -> dict[str, Any]:
     try:
         async with ImmichClient(url, api_key, timeout=15.0, max_retries=1) as client:
@@ -194,15 +215,25 @@ async def _check_immich(url: str, api_key: str) -> dict[str, Any]:
             ver = await client.get_server_version()
             user = await client.get_my_user()
             dups = await client.get_duplicates()
+            features_raw = await client.get_server_features()
+            search_schema = await client.probe_search_schema()
             ver_str = (
                 f"{ver.get('major')}.{ver.get('minor')}.{ver.get('patch')}"
                 if "major" in ver
                 else str(ver.get("version") or "unknown")
             )
+            relevant_features = {
+                key: bool(features_raw[key])
+                for key in _DOCTOR_FEATURE_KEYS
+                if key in features_raw
+            }
             return {
                 "ok": True,
                 "ping": ping.get("res"),
                 "server_version": ver_str,
+                "search_schema": search_schema,
+                "features_available": bool(features_raw),
+                "features": relevant_features,
                 "user_email": user.get("email"),
                 "duplicate_groups": len(dups),
             }
@@ -313,9 +344,46 @@ def scan(
             help="Opt-in local Poisson-blended best-eyes composite when a burst winner has a blink fixable from another burst frame (disabled by default).",
         ),
     ] = None,
+    preserve_metadata: Annotated[
+        bool | None,
+        typer.Option(
+            "--preserve-metadata/--no-preserve-metadata",
+            help="Preserve favorite, albums, tags, description, rating, and GPS from culled burst losers onto KEEP #1 (enabled by default).",
+        ),
+    ] = None,
+    prefer_raw: Annotated[
+        bool,
+        typer.Option(
+            "--prefer-raw",
+            help="Prefer RAW files (.DNG/.CR3/.ARW/.NEF/etc.) as KEEP #1 in mixed RAW+JPEG bursts.",
+        ),
+    ] = False,
+    prefer_jpeg: Annotated[
+        bool,
+        typer.Option(
+            "--prefer-jpeg",
+            help="Prefer JPEG/HEIC files as KEEP #1 in mixed RAW+JPEG bursts.",
+        ),
+    ] = False,
+    pair_raw_jpeg: Annotated[
+        bool | None,
+        typer.Option(
+            "--pair-raw-jpeg/--no-pair-raw-jpeg",
+            help="Pair standalone RAW+JPEG files sharing the same filename stem (e.g. DSC_0001.DNG + DSC_0001.jpg).",
+        ),
+    ] = None,
     json_out: Annotated[bool, typer.Option("--json", help="Emit JSON summary.")] = False,
 ) -> None:
     """Scan Immich photos, score blur/blinks/exposure/memes on GPU, and rank burst groups."""
+    if prefer_raw and prefer_jpeg:
+        msg = "Cannot combine --prefer-raw and --prefer-jpeg."
+        if json_out:
+            typer.echo(json.dumps({"error": msg}))
+        else:
+            typer.echo(f"Error: {msg}", err=True)
+        raise typer.Exit(code=1)
+
+    raw_jpeg_pref: str | None = "raw" if prefer_raw else ("jpeg" if prefer_jpeg else None)
     settings = resolve_settings(
         immich_url=url,
         api_key=api_key,
@@ -335,6 +403,9 @@ def scan(
         offline=offline,
         tier2_score_gap_threshold=tier2_score_gap,
         best_eyes_composite=best_eyes_composite,
+        preserve_metadata=preserve_metadata,
+        raw_jpeg_preference=raw_jpeg_pref,
+        pair_raw_jpeg=pair_raw_jpeg,
     )
 
     def _progress(msg: str) -> None:
@@ -357,6 +428,9 @@ def scan(
                 include_archived=include_archived,
                 with_stacked=with_stacked,
                 best_eyes_composite=best_eyes_composite,
+                preserve_metadata=preserve_metadata,
+                raw_jpeg_preference=raw_jpeg_pref,
+                pair_raw_jpeg=pair_raw_jpeg,
                 progress_cb=_progress,
             )
         )
@@ -394,6 +468,34 @@ def scan(
     if archive_losers:
         verb = "Would archive" if report.dry_run else "Archived"
         typer.echo(f"{verb} {report.archived_count} burst loser(s).")
+        merge_entries = (
+            [p for p in report.metadata_merge_plans if p.get("has_changes")]
+            if report.dry_run
+            else [m for m in report.metadata_merges if m.get("applied")]
+        )
+        if merge_entries:
+            favs = sum(1 for p in merge_entries if p.get("promoted_favorite"))
+            albs = sum(len(p.get("album_ids") or []) for p in merge_entries)
+            tags = sum(len(p.get("tag_ids") or []) for p in merge_entries)
+            descs = sum(1 for p in merge_entries if p.get("copied_description") is not None)
+            ratings = sum(1 for p in merge_entries if p.get("copied_rating") is not None)
+            gps = sum(
+                1
+                for p in merge_entries
+                if p.get("copied_latitude") is not None and p.get("copied_longitude") is not None
+            )
+            m_verb = "would update" if report.dry_run else "updated"
+            extra = ""
+            if ratings > 0:
+                extra += f", ratings={ratings}"
+            if gps > 0:
+                extra += f", gps={gps}"
+            typer.echo(
+                f"Metadata merge: {m_verb} {len(merge_entries)} winner(s) "
+                f"(favorites={favs}, albums={albs}, tags={tags}, descriptions={descs}{extra})."
+            )
+        for note in report.metadata_merge_warnings:
+            typer.echo(f"Note: {note}")
     if stack_bursts:
         verb = "would be created" if report.dry_run else "created"
         if report.stacks_skipped > 0:

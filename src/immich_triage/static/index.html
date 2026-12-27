@@ -899,6 +899,120 @@
       pointer-events: none;
     }
 
+    .merge-preview-bar {
+      background: var(--bg-surface);
+      border: 1px solid var(--keep);
+      border-radius: 10px;
+      padding: 0.55rem 0.9rem;
+      margin-bottom: 0.9rem;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+      font-size: 0.85rem;
+    }
+
+    .merge-preview-bar.is-disabled {
+      border-color: var(--warn);
+      color: var(--text-muted);
+    }
+
+    .merge-transfer-pill {
+      font-size: 0.76rem;
+      padding: 0.25rem 0.55rem;
+      border-radius: 7px;
+      border: 1px solid var(--keep);
+      background: var(--bg-elevated);
+      color: var(--keep);
+      font-weight: 500;
+      line-height: 1.35;
+    }
+
+    .merge-transfer-pill.is-disabled {
+      border-color: var(--border);
+      color: var(--text-muted);
+      text-decoration: line-through;
+    }
+
+    #history-dialog:modal {
+      margin: 0 0 0 auto;
+      max-inline-size: none;
+      max-block-size: none;
+      inline-size: min(500px, 94vw);
+      block-size: 100dvh;
+      border-radius: 12px 0 0 12px;
+      padding: 0;
+      border: 1px solid var(--border);
+      border-inline-end: none;
+      background: var(--bg-surface);
+      color: var(--text-main);
+      overflow: hidden;
+      overscroll-behavior: contain;
+    }
+
+    #history-dialog[open] {
+      display: flex;
+      flex-direction: column;
+    }
+
+    .history-header {
+      padding: 0.9rem 1.15rem;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      flex-shrink: 0;
+    }
+
+    .history-header h1 {
+      margin: 0;
+      font-size: 1.05rem;
+    }
+
+    .history-body {
+      flex: 1;
+      min-block-size: 0;
+      overflow-y: auto;
+      padding: 0.9rem 1.15rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.75rem;
+    }
+
+    .history-item {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.75rem 0.85rem;
+      background: var(--bg-elevated);
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+    }
+
+    .history-item-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+    }
+
+    .history-meta {
+      font-size: 0.8rem;
+      color: var(--text-muted);
+      word-break: break-word;
+    }
+
+    .history-merge-box {
+      font-size: 0.78rem;
+      padding: 0.4rem 0.55rem;
+      border-radius: 7px;
+      border: 1px solid var(--keep);
+      background: var(--bg-surface);
+      color: var(--text-main);
+    }
+
     [hidden] {
       display: none !important;
     }
@@ -923,6 +1037,7 @@
       <span>Stacked: <strong id="stat-stacked">0</strong></span>
       <span>Junk: <strong id="stat-junk">0</strong></span>
       <button type="button" id="btn-undo" title="Roll back the most recent live archive or stack batch" disabled>Undo</button>
+      <button type="button" id="btn-history" title="Inspect triage action history, metadata merges, and selective rollback">History</button>
       <button type="button" id="btn-scan" title="Run incremental scan">Scan Library</button>
     </div>
   </header>
@@ -941,12 +1056,17 @@
           <button type="button" id="btn-select-losers">Select Losers [S]</button>
           <button type="button" id="btn-burst-keep-all" class="keep-btn">Keep All [X]</button>
           <button type="button" id="btn-burst-stack" class="keep-btn">Stack group (KEEP #1 on top)</button>
+          <label class="select-label" title="Copy favorite, albums, tags, and description from culled losers onto KEEP #1 before archiving or trashing">
+            <input id="chk-preserve-metadata" type="checkbox" checked>
+            Preserve metadata
+          </label>
           <button type="button" id="btn-burst-quarantine" class="warn-btn">Stage Selected to Review [Q]</button>
           <button type="button" id="btn-burst-archive" class="primary">Archive Selected [A]</button>
           <button type="button" id="btn-burst-trash" class="danger-btn">Trash Selected [D]</button>
         </div>
       </div>
 
+      <div id="burst-merge-preview" class="merge-preview-bar" role="status" hidden></div>
       <div id="burst-grid" class="burst-grid"></div>
       <div id="burst-empty" class="empty-state" hidden>
         <h2>No burst groups left to triage</h2>
@@ -1095,6 +1215,17 @@
     </form>
   </dialog>
 
+  <dialog id="history-dialog" closedby="any" aria-labelledby="history-dialog-title">
+    <header class="history-header">
+      <h1 id="history-dialog-title">Undo &amp; Action History</h1>
+      <div class="toolbar-group">
+        <button type="button" id="btn-history-refresh">Refresh</button>
+        <button type="button" id="btn-history-close" autofocus>Close</button>
+      </div>
+    </header>
+    <div id="history-list" class="history-body"></div>
+  </dialog>
+
   <script>
     const state = {
       view: "bursts",
@@ -1110,6 +1241,10 @@
       junkFocusIdx: 0,
       junkSelected: new Set(),
       pendingTrashIds: [],
+      preserveMetadata: true,
+      mergePreview: null,
+      mergePreviewKey: "",
+      mergePreviewSeq: 0,
       stats: null,
     };
 
@@ -1288,6 +1423,8 @@
       el("burst-count-pill").textContent = String(state.burstsTotal);
       el("junk-count-pill").textContent = String(state.junkTotal);
       el("btn-junk-restore").hidden = !state.junkIncludeActed;
+      state.mergePreview = null;
+      state.mergePreviewKey = "";
       syncBurstSelection();
       renderBurstGroup();
       renderJunkGrid();
@@ -1360,7 +1497,112 @@
       }
     }
 
-    function renderBurstGroup() {
+    function formatTransferParts(obj) {
+      const parts = [];
+      if (obj.promoted_favorite || obj.favorite) parts.push("Favorite");
+      const albums = obj.album_names || [];
+      if (albums.length) {
+        parts.push(
+          albums.length === 1
+            ? `Album: ${albums[0]}`
+            : `+${albums.length} albums (${albums.slice(0, 2).join(", ")}${albums.length > 2 ? ", ..." : ""})`
+        );
+      } else if ((obj.album_ids || []).length) {
+        const n = obj.album_ids.length;
+        parts.push(`+${n} album${n === 1 ? "" : "s"}`);
+      }
+      const tags = obj.tag_names || [];
+      if (tags.length) {
+        parts.push(
+          tags.length === 1
+            ? `Tag: #${tags[0]}`
+            : `+${tags.length} tags (${tags.slice(0, 2).map((t) => `#${t}`).join(", ")}${tags.length > 2 ? ", ..." : ""})`
+        );
+      } else if ((obj.tag_ids || []).length) {
+        const n = obj.tag_ids.length;
+        parts.push(`+${n} tag${n === 1 ? "" : "s"}`);
+      }
+      const desc = obj.copied_description ?? obj.description ?? null;
+      if (desc) {
+        const clipped = desc.length > 40 ? `${desc.slice(0, 37)}...` : desc;
+        parts.push(`Caption: "${clipped}"`);
+      }
+      const rating = obj.copied_rating ?? obj.rating ?? null;
+      if (rating != null && rating > 0) {
+        parts.push(`${rating}\u2605`);
+      }
+      if (obj.has_location || (obj.copied_latitude != null && obj.copied_longitude != null)) {
+        parts.push("GPS");
+      }
+      return parts;
+    }
+
+    function renderMergePreviewBar() {
+      const bar = el("burst-merge-preview");
+      const grp = state.bursts[state.groupIdx];
+      const preview = state.mergePreview;
+      if (!grp || !preview || preview.group_id !== grp.group_id || !preview.plan || !preview.plan.has_changes) {
+        bar.hidden = true;
+        bar.replaceChildren();
+        return;
+      }
+      const parts = formatTransferParts(preview.plan);
+      if (!parts.length) {
+        bar.hidden = true;
+        bar.replaceChildren();
+        return;
+      }
+      bar.hidden = false;
+      bar.classList.toggle("is-disabled", !state.preserveMetadata);
+      bar.replaceChildren();
+      const badge = document.createElement("span");
+      badge.className = `badge ${state.preserveMetadata ? "keep" : "warn"}`;
+      badge.textContent = state.preserveMetadata ? "PRE-CULL MERGE" : "MERGE OFF";
+      bar.appendChild(badge);
+      const summary = document.createElement("span");
+      summary.textContent = state.preserveMetadata
+        ? `Will preserve onto KEEP #1 before archive/trash: ${parts.join(" · ")}`
+        : `Preserve metadata is off; these loser attributes will not transfer: ${parts.join(" · ")}`;
+      bar.appendChild(summary);
+    }
+
+    async function loadBurstMergePreview() {
+      const grp = state.bursts[state.groupIdx];
+      if (!grp || !grp.members || grp.members.length < 2) {
+        state.mergePreview = null;
+        state.mergePreviewKey = "";
+        renderMergePreviewBar();
+        return;
+      }
+      const selectedLosers = grp.members
+        .filter((m) => !m.is_winner && state.burstSelected.has(m.asset_id))
+        .map((m) => m.asset_id);
+      const targetLosers = selectedLosers.length
+        ? selectedLosers
+        : grp.members.filter((m) => !m.is_winner).map((m) => m.asset_id);
+      const cacheKey = `${grp.group_id}|${grp.winner_asset_id}|${targetLosers.join(",")}`;
+      if (cacheKey === state.mergePreviewKey && state.mergePreview) {
+        renderMergePreviewBar();
+        return;
+      }
+      const seq = ++state.mergePreviewSeq;
+      try {
+        const qs = targetLosers.map((id) => `loser_ids=${encodeURIComponent(id)}`).join("&");
+        const url = `/api/bursts/${encodeURIComponent(grp.group_id)}/merge-preview${qs ? `?${qs}` : ""}`;
+        const data = await apiJson(url);
+        if (seq !== state.mergePreviewSeq) return;
+        state.mergePreview = data;
+        state.mergePreviewKey = cacheKey;
+        renderBurstGroup({ skipPreviewFetch: true });
+      } catch {
+        if (seq !== state.mergePreviewSeq) return;
+        state.mergePreview = null;
+        state.mergePreviewKey = cacheKey;
+        renderMergePreviewBar();
+      }
+    }
+
+    function renderBurstGroup({ skipPreviewFetch = false } = {}) {
       const grid = el("burst-grid");
       const empty = el("burst-empty");
       grid.replaceChildren();
@@ -1377,6 +1619,7 @@
         el("btn-burst-keep-all").disabled = true;
         stackBtn.disabled = true;
         stackBtn.textContent = "Stack group (KEEP #1 on top)";
+        el("burst-merge-preview").hidden = true;
         empty.hidden = false;
         updateActionButtonLabels();
         return;
@@ -1481,6 +1724,25 @@
         }
         body.appendChild(reasons);
 
+        const activePreview =
+          state.mergePreview && state.mergePreview.group_id === grp.group_id
+            ? state.mergePreview
+            : null;
+        const loserTransfer =
+          !member.is_winner && activePreview && activePreview.per_loser
+            ? activePreview.per_loser[member.asset_id]
+            : null;
+        if (loserTransfer && loserTransfer.has_transfers) {
+          const transferParts = formatTransferParts(loserTransfer);
+          if (transferParts.length) {
+            const pill = document.createElement("div");
+            pill.className = "merge-transfer-pill";
+            if (!state.preserveMetadata) pill.classList.add("is-disabled");
+            pill.textContent = `\u2192 KEEP #1: ${transferParts.join(" · ")}`;
+            body.appendChild(pill);
+          }
+        }
+
         const actions = document.createElement("div");
         actions.className = "card-actions";
 
@@ -1520,7 +1782,11 @@
         card.appendChild(body);
         grid.appendChild(card);
       });
+      renderMergePreviewBar();
       updateActionButtonLabels();
+      if (!skipPreviewFetch) {
+        loadBurstMergePreview();
+      }
     }
 
     function renderJunkGrid() {
@@ -2412,8 +2678,12 @@
           notes.push(`${stackedSelected} selected photo(s) belong to an existing stack.`);
         }
         const extraNote = notes.length ? ` Warning: ${notes.join(" ")}` : "";
+        const metaNote =
+          state.preserveMetadata && state.view === "bursts"
+            ? " Winner metadata preservation is enabled (favorite, albums, tags, and description transfer to KEEP #1 first)."
+            : "";
         el("trash-dialog-body").textContent =
-          `Move ${ids.length} selected asset(s) to Immich Trash? Uses DELETE /api/assets with force: false.${extraNote}`;
+          `Move ${ids.length} selected asset(s) to Immich Trash? Uses DELETE /api/assets with force: false.${metaNote}${extraNote}`;
         el("trash-dialog").showModal();
         return;
       }
@@ -2424,6 +2694,7 @@
             asset_ids: ids,
             action,
             confirm_trash: confirmTrash,
+            preserve_metadata: state.preserveMetadata,
           }),
         });
         if (state.view === "junk") {
@@ -2432,6 +2703,7 @@
         const modeNote = res.dry_run ? " (dry run)" : "";
         const lpCount = res.live_photo_companion_count || 0;
         const lpNote = lpCount > 0 ? ` | ${lpCount} Live Photo companion video(s) preserved` : "";
+        const mergeNote = formatMetadataMergeToast(res);
         const extraWarns = (res.warnings || []).filter((w) => !String(w).includes("livePhotoVideoId"));
         const warnNote = extraWarns.length ? ` | ${extraWarns[0]}` : "";
         if (action === "stack") {
@@ -2442,12 +2714,147 @@
             showToast(`STACKED${stackTag}: ${res.count} asset(s) with KEEP #1 on top${modeNote}${lpNote}${warnNote}.`);
           }
         } else {
-          showToast(`${action.toUpperCase()}: ${res.count} asset(s)${modeNote}${lpNote}${warnNote}.`);
+          showToast(`${action.toUpperCase()}: ${res.count} asset(s)${modeNote}${mergeNote}${lpNote}${warnNote}.`);
         }
         await refreshData();
       } catch (err) {
         showToast(`Action failed: ${err.message}`);
       }
+    }
+
+    function formatMetadataMergeToast(res) {
+      const entries = (res.dry_run ? res.metadata_merge_plan : res.metadata_merges) || [];
+      if (!entries.length) return "";
+      let favs = 0;
+      let albums = 0;
+      let tags = 0;
+      let descs = 0;
+      let ratings = 0;
+      let gps = 0;
+      for (const entry of entries) {
+        if (entry.promoted_favorite) favs += 1;
+        albums += (entry.album_ids || []).length;
+        tags += (entry.tag_ids || []).length;
+        if (entry.copied_description) descs += 1;
+        if (entry.copied_rating != null && entry.copied_rating > 0) ratings += 1;
+        if (entry.copied_latitude != null && entry.copied_longitude != null) gps += 1;
+      }
+      const parts = [];
+      if (favs > 0) parts.push("favorite");
+      if (albums > 0) parts.push(`+${albums} album${albums === 1 ? "" : "s"}`);
+      if (tags > 0) parts.push(`+${tags} tag${tags === 1 ? "" : "s"}`);
+      if (descs > 0) parts.push("description");
+      if (ratings > 0) parts.push("rating");
+      if (gps > 0) parts.push("GPS");
+      if (!parts.length) return "";
+      const prefix = res.dry_run ? "would preserve on winner" : "preserved on winner";
+      return ` | ${prefix}: ${parts.join(", ")}`;
+    }
+
+    const historyDialog = el("history-dialog");
+
+    async function loadHistoryDrawer() {
+      const list = el("history-list");
+      list.replaceChildren();
+      const loading = document.createElement("p");
+      loading.className = "history-meta";
+      loading.textContent = "Loading action history...";
+      list.appendChild(loading);
+      try {
+        const data = await apiJson("/api/history?limit=40");
+        const items = data.items || [];
+        list.replaceChildren();
+        if (!items.length) {
+          const empty = document.createElement("div");
+          empty.className = "empty-state";
+          empty.innerHTML = "<h2>No triage actions logged yet</h2><p>Actions taken in Burst Ranker, Junk Quarantine, or CLI scans appear here with metadata-merge audit details.</p>";
+          list.appendChild(empty);
+          return;
+        }
+        for (const batch of items) {
+          const card = document.createElement("article");
+          card.className = "history-item";
+
+          const top = document.createElement("div");
+          top.className = "history-item-top";
+          const badges = document.createElement("div");
+          badges.className = "toolbar-group";
+          const actBadge = document.createElement("span");
+          const actLower = String(batch.action || "").toLowerCase();
+          actBadge.className = `badge ${actLower === "trash" ? "danger" : (actLower === "stack" || actLower === "keep" ? "keep" : "warn")}`;
+          actBadge.textContent = `${actLower.toUpperCase()} (${batch.asset_count})`;
+          badges.appendChild(actBadge);
+          if (batch.dry_run) {
+            const dryBadge = document.createElement("span");
+            dryBadge.className = "badge";
+            dryBadge.textContent = "DRY RUN";
+            badges.appendChild(dryBadge);
+          }
+          top.appendChild(badges);
+
+          if (batch.can_undo) {
+            const undoBtn = document.createElement("button");
+            undoBtn.type = "button";
+            undoBtn.className = "keep-btn";
+            undoBtn.textContent = batch.action === "stack" ? "Undo stack" : "Undo archive";
+            undoBtn.addEventListener("click", async () => {
+              undoBtn.disabled = true;
+              try {
+                const res = await apiJson("/api/undo", {
+                  method: "POST",
+                  body: JSON.stringify({
+                    action: batch.action,
+                    batch_timestamp: batch.executed_at,
+                  }),
+                });
+                const modeNote = res.dry_run ? " (dry run)" : "";
+                showToast(`UNDO${modeNote}: rolled back ${batch.action} batch (${res.count} asset(s)).`);
+                await refreshData();
+                await loadHistoryDrawer();
+              } catch (err) {
+                showToast(`Selective undo failed: ${err.message}`);
+                undoBtn.disabled = false;
+              }
+            });
+            top.appendChild(undoBtn);
+          }
+          card.appendChild(top);
+
+          const ts = document.createElement("div");
+          ts.className = "history-meta";
+          const filesText = (batch.sample_files || []).length
+            ? ` · ${batch.sample_files.join(", ")}${batch.asset_count > batch.sample_files.length ? ", ..." : ""}`
+            : "";
+          const albumText = batch.album_name ? ` · Album: ${batch.album_name}` : "";
+          ts.textContent = `${batch.executed_at}${albumText}${filesText}`;
+          card.appendChild(ts);
+
+          for (const merge of batch.metadata_merges || []) {
+            const mParts = formatTransferParts(merge);
+            if (!mParts.length) continue;
+            const mBox = document.createElement("div");
+            mBox.className = "history-merge-box";
+            const shortWinner = String(merge.winner_asset_id || "").slice(0, 8);
+            mBox.textContent = `Metadata merged to KEEP #1 [${shortWinner}]: ${mParts.join(" · ")}`;
+            card.appendChild(mBox);
+          }
+
+          list.appendChild(card);
+        }
+      } catch (err) {
+        list.replaceChildren();
+        const errEl = document.createElement("p");
+        errEl.className = "history-meta";
+        errEl.textContent = `Could not load history: ${err.message}`;
+        list.appendChild(errEl);
+      }
+    }
+
+    function openHistoryDrawer() {
+      if (!historyDialog.open) {
+        historyDialog.showModal();
+      }
+      loadHistoryDrawer();
     }
 
     async function loadJunkFiltered() {
@@ -2518,6 +2925,29 @@
     el("btn-junk-archive").addEventListener("click", () => runAction("archive"));
     el("btn-junk-restore").addEventListener("click", () => runAction("restore"));
     el("btn-junk-trash").addEventListener("click", () => runAction("trash", false));
+
+    el("chk-preserve-metadata").addEventListener("change", (e) => {
+      state.preserveMetadata = e.target.checked;
+      renderBurstGroup({ skipPreviewFetch: true });
+    });
+
+    el("btn-history").addEventListener("click", openHistoryDrawer);
+    el("btn-history-close").addEventListener("click", () => historyDialog.close());
+    el("btn-history-refresh").addEventListener("click", loadHistoryDrawer);
+
+    if (!("closedBy" in HTMLDialogElement.prototype)) {
+      const isOutsideDialog = (e, dialog) => {
+        const r = dialog.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      let pressedOutside = false;
+      historyDialog.addEventListener("pointerdown", (e) => {
+        pressedOutside = isOutsideDialog(e, historyDialog);
+      });
+      historyDialog.addEventListener("pointerup", (e) => {
+        if (pressedOutside && isOutsideDialog(e, historyDialog)) historyDialog.close();
+      });
+    }
 
     el("chk-include-acted").addEventListener("change", (e) => {
       state.junkIncludeActed = e.target.checked;
@@ -2612,7 +3042,7 @@
     });
 
     document.addEventListener("keydown", (e) => {
-      if (trashDialog.open) return;
+      if (trashDialog.open || historyDialog.open) return;
       const target = e.target;
       const tag = target && target.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (target && target.isContentEditable)) return;

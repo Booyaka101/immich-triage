@@ -15,22 +15,31 @@ from pathlib import Path
 from typing import Any
 
 from immich_triage.bursts import (
+    VALID_RAW_JPEG_PREFERENCES,
     apply_tier2_tiebreaker_to_group,
     cluster_and_rank_bursts,
+    is_jpeg_filename,
+    is_raw_filename,
     needs_tier2_tiebreaker,
     plan_best_eyes_composite,
 )
-from immich_triage.client import DuplicateGroup, ExifInfo, ImmichApiError, ImmichAsset, ImmichClient
+from immich_triage.client import (
+    AlbumInfo,
+    DuplicateGroup,
+    ExifInfo,
+    ImmichApiError,
+    ImmichAsset,
+    ImmichClient,
+    ImmichPermissionError,
+    _as_valid_coord,
+    _as_valid_rating,
+)
 from immich_triage.config import TriageSettings, save_saved_config
 from immich_triage.db import BurstGroupRecord, TriageDB, utc_now_iso
 
 VALID_ACTIONS = frozenset({"keep", "quarantine", "archive", "restore", "trash", "stack"})
 VALID_STACK_POLICIES = frozenset({"skip", "merge"})
 VALID_UNDO_ACTIONS = frozenset({"archive", "stack", "all", "auto"})
-
-_RAW_EXTENSIONS = frozenset(
-    {".dng", ".cr2", ".cr3", ".nef", ".arw", ".raf", ".orf", ".rw2", ".pef", ".srw", ".sr2", ".kdc", ".mrw", ".3fr"}
-)
 
 # Lazily created single-worker executor used only by server mode so MediaPipe stays on one thread
 # without blocking FastAPI's event loop or triggering Windows exit crashes in CLI runs.
@@ -112,6 +121,798 @@ class ScanReport:
     tier2_swaps: int = 0
     composites_created: int = 0
     composite_results: list[dict[str, Any]] = field(default_factory=list)
+    metadata_merge_plans: list[dict[str, Any]] = field(default_factory=list)
+    metadata_merges: list[dict[str, Any]] = field(default_factory=list)
+    metadata_merges_applied: int = 0
+    metadata_merge_warnings: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class AssetMetadataSnapshot:
+    """Normalized asset metadata snapshot used to plan deterministic winner merges."""
+
+    asset_id: str
+    is_favorite: bool = False
+    album_ids: list[str] = field(default_factory=list)
+    album_names: dict[str, str] = field(default_factory=dict)
+    tag_ids: list[str] = field(default_factory=list)
+    tag_names: dict[str, str] = field(default_factory=dict)
+    description: str | None = None
+    rating: int | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    rank: int | None = None
+
+
+@dataclass(slots=True)
+class MetadataMergePlan:
+    """Non-destructive, idempotent metadata transfer plan from culled losers onto a winner."""
+
+    winner_asset_id: str
+    loser_asset_ids: list[str]
+    promoted_favorite: bool = False
+    album_ids: list[str] = field(default_factory=list)
+    album_names: list[str] = field(default_factory=list)
+    tag_ids: list[str] = field(default_factory=list)
+    tag_names: list[str] = field(default_factory=list)
+    copied_description: str | None = None
+    copied_description_from: str | None = None
+    copied_rating: int | None = None
+    copied_rating_from: str | None = None
+    copied_latitude: float | None = None
+    copied_longitude: float | None = None
+    copied_location_from: str | None = None
+    skipped_descriptions: list[dict[str, str]] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    group_id: str | None = None
+
+    @property
+    def has_changes(self) -> bool:
+        return bool(
+            self.promoted_favorite
+            or self.album_ids
+            or self.tag_ids
+            or self.copied_description is not None
+            or self.copied_rating is not None
+            or (self.copied_latitude is not None and self.copied_longitude is not None)
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "group_id": self.group_id,
+            "winner_asset_id": self.winner_asset_id,
+            "loser_asset_ids": list(self.loser_asset_ids),
+            "promoted_favorite": self.promoted_favorite,
+            "album_ids": list(self.album_ids),
+            "album_names": list(self.album_names),
+            "tag_ids": list(self.tag_ids),
+            "tag_names": list(self.tag_names),
+            "copied_description": self.copied_description,
+            "copied_description_from": self.copied_description_from,
+            "copied_rating": self.copied_rating,
+            "copied_rating_from": self.copied_rating_from,
+            "copied_latitude": self.copied_latitude,
+            "copied_longitude": self.copied_longitude,
+            "copied_location_from": self.copied_location_from,
+            "skipped_descriptions": list(self.skipped_descriptions),
+            "warnings": list(self.warnings),
+            "has_changes": self.has_changes,
+        }
+
+
+def _clean_description(raw: Any) -> str | None:
+    if isinstance(raw, str) and raw.strip():
+        return raw
+    return None
+
+
+def _coerce_metadata_snapshot(
+    item: AssetMetadataSnapshot | ImmichAsset | dict[str, Any],
+) -> AssetMetadataSnapshot:
+    if isinstance(item, AssetMetadataSnapshot):
+        return item
+    if isinstance(item, ImmichAsset):
+        tag_names = {
+            str(t["id"]).strip(): str(t.get("value") or t.get("name") or t["id"])
+            for t in item.tags
+            if isinstance(t, dict) and str(t.get("id") or "").strip()
+        }
+        return AssetMetadataSnapshot(
+            asset_id=item.id,
+            is_favorite=bool(item.is_favorite),
+            tag_ids=item.tag_ids,
+            tag_names=tag_names,
+            description=item.description,
+            rating=item.rating,
+            latitude=item.latitude,
+            longitude=item.longitude,
+        )
+    if not isinstance(item, dict):
+        raise TypeError(f"Unsupported metadata snapshot type: {type(item).__name__}")
+
+    asset_id = str(item.get("asset_id") or item.get("id") or "").strip()
+    is_fav = bool(item.get("is_favorite", item.get("isFavorite", False)))
+
+    album_ids: list[str] = []
+    album_names: dict[str, str] = {}
+    raw_albums = item.get("albums")
+    if isinstance(raw_albums, list):
+        for alb in raw_albums:
+            if isinstance(alb, AlbumInfo):
+                aid = alb.id.strip()
+                if aid and aid not in album_names:
+                    album_ids.append(aid)
+                    album_names[aid] = alb.album_name
+            elif isinstance(alb, dict):
+                aid = str(alb.get("id") or "").strip()
+                if aid and aid not in album_names:
+                    album_ids.append(aid)
+                    album_names[aid] = str(alb.get("albumName") or alb.get("album_name") or "")
+            elif isinstance(alb, str) and alb.strip():
+                aid = alb.strip()
+                if aid not in album_names:
+                    album_ids.append(aid)
+                    album_names[aid] = ""
+    raw_album_ids = item.get("album_ids") or item.get("albumIds") or []
+    raw_album_name_map = item.get("album_names") if isinstance(item.get("album_names"), dict) else {}
+    for raw_aid in raw_album_ids:
+        aid = str(raw_aid).strip()
+        if aid and aid not in album_names:
+            album_ids.append(aid)
+            album_names[aid] = str(raw_album_name_map.get(aid) or "")
+
+    tag_ids: list[str] = []
+    tag_names: dict[str, str] = {}
+    raw_tags = item.get("tags")
+    if isinstance(raw_tags, list):
+        for tag in raw_tags:
+            if isinstance(tag, dict):
+                tid = str(tag.get("id") or "").strip()
+                if tid and tid not in tag_names:
+                    tag_ids.append(tid)
+                    tag_names[tid] = str(tag.get("value") or tag.get("name") or tid)
+            elif isinstance(tag, str) and tag.strip():
+                tid = tag.strip()
+                if tid not in tag_names:
+                    tag_ids.append(tid)
+                    tag_names[tid] = tid
+    raw_tag_ids = item.get("tag_ids") or item.get("tagIds") or []
+    raw_tag_name_map = item.get("tag_names") if isinstance(item.get("tag_names"), dict) else {}
+    for raw_tid in raw_tag_ids:
+        tid = str(raw_tid).strip()
+        if tid and tid not in tag_names:
+            tag_ids.append(tid)
+            tag_names[tid] = str(raw_tag_name_map.get(tid) or tid)
+
+    exif_obj = item.get("exifInfo") if isinstance(item.get("exifInfo"), dict) else {}
+    raw_desc = item.get("description")
+    if _clean_description(raw_desc) is None:
+        raw_desc = exif_obj.get("description")
+
+    rating = _as_valid_rating(item.get("rating"))
+    if rating is None:
+        rating = _as_valid_rating(exif_obj.get("rating"))
+
+    lat = _as_valid_coord(item.get("latitude"), limit=90.0)
+    lon = _as_valid_coord(item.get("longitude"), limit=180.0)
+    if lat is None or lon is None:
+        lat = _as_valid_coord(exif_obj.get("latitude"), limit=90.0)
+        lon = _as_valid_coord(exif_obj.get("longitude"), limit=180.0)
+    if lat is None or lon is None:
+        lat = lon = None
+
+    raw_rank = item.get("rank")
+    rank = int(raw_rank) if isinstance(raw_rank, int) and not isinstance(raw_rank, bool) else None
+
+    return AssetMetadataSnapshot(
+        asset_id=asset_id,
+        is_favorite=is_fav,
+        album_ids=album_ids,
+        album_names=album_names,
+        tag_ids=tag_ids,
+        tag_names=tag_names,
+        description=_clean_description(raw_desc),
+        rating=rating,
+        latitude=lat,
+        longitude=lon,
+        rank=rank,
+    )
+
+
+def plan_metadata_merge(
+    winner: AssetMetadataSnapshot | ImmichAsset | dict[str, Any],
+    losers: list[AssetMetadataSnapshot | ImmichAsset | dict[str, Any]],
+    *,
+    exclude_album_names: tuple[str, ...] | list[str] | set[str] = ("Triage: Review",),
+    exclude_album_ids: tuple[str, ...] | list[str] | set[str] = (),
+    group_id: str | None = None,
+) -> MetadataMergePlan:
+    """Compute a deterministic, non-destructive, idempotent metadata merge from losers onto winner."""
+    win = _coerce_metadata_snapshot(winner)
+    indexed_losers = [
+        (idx, _coerce_metadata_snapshot(item))
+        for idx, item in enumerate(losers)
+    ]
+    # Highest-ranked loser (smallest positive rank) takes precedence; preserve input order on ties.
+    indexed_losers.sort(
+        key=lambda pair: (pair[1].rank is None, pair[1].rank if pair[1].rank is not None else 0, pair[0])
+    )
+    ordered_losers = [snap for _idx, snap in indexed_losers if snap.asset_id != win.asset_id]
+
+    excluded_names = {
+        str(name).strip().lower() for name in exclude_album_names if str(name).strip()
+    }
+    excluded_ids = {str(aid).strip() for aid in exclude_album_ids if str(aid).strip()}
+
+    promoted_favorite = (not win.is_favorite) and any(item.is_favorite for item in ordered_losers)
+
+    winner_albums = set(win.album_ids)
+    merged_album_ids: list[str] = []
+    merged_album_names: list[str] = []
+    seen_albums: set[str] = set()
+    for loser in ordered_losers:
+        for aid in loser.album_ids:
+            if aid in winner_albums or aid in excluded_ids or aid in seen_albums:
+                continue
+            alb_name = loser.album_names.get(aid, "")
+            if alb_name and alb_name.strip().lower() in excluded_names:
+                continue
+            seen_albums.add(aid)
+            merged_album_ids.append(aid)
+            merged_album_names.append(alb_name or aid)
+
+    winner_tags = set(win.tag_ids)
+    merged_tag_ids: list[str] = []
+    merged_tag_names: list[str] = []
+    seen_tags: set[str] = set()
+    for loser in ordered_losers:
+        for tid in loser.tag_ids:
+            if tid in winner_tags or tid in seen_tags:
+                continue
+            seen_tags.add(tid)
+            merged_tag_ids.append(tid)
+            merged_tag_names.append(loser.tag_names.get(tid) or tid)
+
+    winner_desc = _clean_description(win.description)
+    copied_description: str | None = None
+    copied_description_from: str | None = None
+    skipped_descriptions: list[dict[str, str]] = []
+    warnings: list[str] = []
+
+    loser_descriptions = [
+        (loser.asset_id, desc)
+        for loser in ordered_losers
+        if (desc := _clean_description(loser.description)) is not None
+    ]
+    if winner_desc is None:
+        if loser_descriptions:
+            copied_description_from, copied_description = loser_descriptions[0]
+            for other_id, other_desc in loser_descriptions[1:]:
+                if other_desc != copied_description:
+                    skipped_descriptions.append({"asset_id": other_id, "description": other_desc})
+                    warnings.append(
+                        f"Skipped lower-ranked loser description from {other_id} "
+                        f"(copied description from {copied_description_from})."
+                    )
+    else:
+        for loser_id, loser_desc in loser_descriptions:
+            if loser_desc != winner_desc:
+                skipped_descriptions.append({"asset_id": loser_id, "description": loser_desc})
+                warnings.append(
+                    f"Winner {win.asset_id} already has a description; "
+                    f"skipped loser description from {loser_id}."
+                )
+
+    # Rating rule: preserve highest positive star rating [1..5] when winner is unrated or lower.
+    # Never copy -1 (rejected) onto the winner.
+    win_rating = _as_valid_rating(win.rating)
+    copied_rating: int | None = None
+    copied_rating_from: str | None = None
+    best_loser_rating = 0
+    best_loser_rating_id: str | None = None
+    for loser in ordered_losers:
+        lr = _as_valid_rating(loser.rating)
+        if lr is not None and lr >= 1 and lr > best_loser_rating:
+            best_loser_rating = lr
+            best_loser_rating_id = loser.asset_id
+    if best_loser_rating >= 1 and (win_rating is None or (win_rating >= 1 and best_loser_rating > win_rating)):
+        copied_rating = best_loser_rating
+        copied_rating_from = best_loser_rating_id
+
+    # GPS/location rule: copy valid (latitude, longitude) from highest-ranked loser only when winner lacks GPS.
+    win_has_gps = win.latitude is not None and win.longitude is not None
+    copied_latitude: float | None = None
+    copied_longitude: float | None = None
+    copied_location_from: str | None = None
+    loser_coords = [
+        (loser.asset_id, loser.latitude, loser.longitude)
+        for loser in ordered_losers
+        if loser.latitude is not None and loser.longitude is not None
+    ]
+    if not win_has_gps:
+        if loser_coords:
+            copied_location_from, copied_latitude, copied_longitude = loser_coords[0]
+    else:
+        assert win.latitude is not None and win.longitude is not None
+        for loser_id, l_lat, l_lon in loser_coords:
+            assert l_lat is not None and l_lon is not None
+            if abs(l_lat - win.latitude) > 1e-3 or abs(l_lon - win.longitude) > 1e-3:
+                warnings.append(
+                    f"Winner {win.asset_id} already has GPS coordinates; "
+                    f"skipped differing location from {loser_id}."
+                )
+
+    return MetadataMergePlan(
+        winner_asset_id=win.asset_id,
+        loser_asset_ids=[item.asset_id for item in ordered_losers],
+        promoted_favorite=promoted_favorite,
+        album_ids=merged_album_ids,
+        album_names=merged_album_names,
+        tag_ids=merged_tag_ids,
+        tag_names=merged_tag_names,
+        copied_description=copied_description,
+        copied_description_from=copied_description_from,
+        copied_rating=copied_rating,
+        copied_rating_from=copied_rating_from,
+        copied_latitude=copied_latitude,
+        copied_longitude=copied_longitude,
+        copied_location_from=copied_location_from,
+        skipped_descriptions=skipped_descriptions,
+        warnings=warnings,
+        group_id=group_id,
+    )
+
+
+async def apply_metadata_merge(
+    client: ImmichClient | None,
+    plan: MetadataMergePlan,
+    *,
+    dry_run: bool = False,
+    strict: bool = False,
+    db: TriageDB | None = None,
+) -> dict[str, Any]:
+    """Apply a MetadataMergePlan to Immich (or return the exact dry-run plan without writing)."""
+    warnings = list(plan.warnings)
+    if dry_run or not plan.has_changes:
+        return {
+            **plan.to_dict(),
+            "applied": False,
+            "dry_run": dry_run,
+            "applied_album_ids": [],
+            "applied_tag_ids": [],
+            "applied_favorite": False,
+            "applied_description": None,
+            "applied_rating": None,
+            "applied_latitude": None,
+            "applied_longitude": None,
+            "warnings": list(dict.fromkeys(warnings)),
+        }
+
+    if client is None:
+        raise ValueError(
+            "Cannot apply winner metadata merge without Immich URL and API key configured."
+        )
+
+    applied_favorite = False
+    applied_description: str | None = None
+    applied_rating: int | None = None
+    applied_latitude: float | None = None
+    applied_longitude: float | None = None
+    applied_album_ids: list[str] = []
+    applied_tag_ids: list[str] = []
+
+    patch_payload: dict[str, Any] = {}
+    if plan.promoted_favorite:
+        patch_payload["isFavorite"] = True
+    if plan.copied_description is not None:
+        patch_payload["description"] = plan.copied_description
+    if plan.copied_rating is not None:
+        patch_payload["rating"] = plan.copied_rating
+    if plan.copied_latitude is not None and plan.copied_longitude is not None:
+        patch_payload["latitude"] = plan.copied_latitude
+        patch_payload["longitude"] = plan.copied_longitude
+
+    if patch_payload:
+        try:
+            await client.patch_asset(plan.winner_asset_id, patch_payload)
+            applied_favorite = plan.promoted_favorite
+            applied_description = plan.copied_description
+            applied_rating = plan.copied_rating
+            if plan.copied_latitude is not None and plan.copied_longitude is not None:
+                applied_latitude = plan.copied_latitude
+                applied_longitude = plan.copied_longitude
+            if applied_favorite and db is not None:
+                await db.update_asset_favorite(plan.winner_asset_id, True)
+        except ImmichPermissionError:
+            if strict:
+                raise
+            warnings.append(
+                f"Skipped updating winner {plan.winner_asset_id} metadata fields: "
+                "API key lacks asset.update permission (HTTP 403)."
+            )
+
+    for alb_id in plan.album_ids:
+        try:
+            await client.add_assets_to_album(alb_id, [plan.winner_asset_id])
+            applied_album_ids.append(alb_id)
+        except ImmichPermissionError:
+            if strict:
+                raise
+            warnings.append(
+                f"Skipped adding winner {plan.winner_asset_id} to album(s): "
+                "API key lacks albumAsset.create permission (HTTP 403)."
+            )
+            break
+        except ImmichApiError as exc:
+            if exc.status_code not in (404, 405) or strict:
+                raise
+            warnings.append(f"Skipped adding winner to missing album {alb_id} (HTTP {exc.status_code}).")
+
+    if plan.tag_ids:
+        tag_res = await client.add_tags_to_asset(
+            plan.tag_ids, plan.winner_asset_id, strict=strict
+        )
+        applied_tag_ids = list(tag_res["attached"])
+        warnings.extend(tag_res["warnings"])
+
+    return {
+        "group_id": plan.group_id,
+        "winner_asset_id": plan.winner_asset_id,
+        "loser_asset_ids": list(plan.loser_asset_ids),
+        "promoted_favorite": applied_favorite,
+        "album_ids": applied_album_ids,
+        "album_names": [
+            name
+            for aid, name in zip(plan.album_ids, plan.album_names, strict=True)
+            if aid in applied_album_ids
+        ],
+        "tag_ids": applied_tag_ids,
+        "tag_names": [
+            name
+            for tid, name in zip(plan.tag_ids, plan.tag_names, strict=True)
+            if tid in applied_tag_ids
+        ],
+        "copied_description": applied_description,
+        "copied_description_from": plan.copied_description_from if applied_description is not None else None,
+        "copied_rating": applied_rating,
+        "copied_rating_from": plan.copied_rating_from if applied_rating is not None else None,
+        "copied_latitude": applied_latitude,
+        "copied_longitude": applied_longitude,
+        "copied_location_from": plan.copied_location_from if applied_latitude is not None else None,
+        "skipped_descriptions": list(plan.skipped_descriptions),
+        "has_changes": plan.has_changes,
+        "applied": bool(
+            applied_favorite
+            or applied_album_ids
+            or applied_tag_ids
+            or applied_description is not None
+            or applied_rating is not None
+            or (applied_latitude is not None and applied_longitude is not None)
+        ),
+        "dry_run": False,
+        "applied_album_ids": applied_album_ids,
+        "applied_tag_ids": applied_tag_ids,
+        "applied_favorite": applied_favorite,
+        "applied_description": applied_description,
+        "applied_rating": applied_rating,
+        "applied_latitude": applied_latitude,
+        "applied_longitude": applied_longitude,
+        "warnings": list(dict.fromkeys(warnings)),
+    }
+
+
+async def _fetch_asset_metadata_snapshot(
+    client: ImmichClient | None,
+    asset_id: str,
+    *,
+    db_row: dict[str, Any] | None = None,
+    rank: int | None = None,
+    strict: bool = False,
+    snapshot_cache: dict[str, AssetMetadataSnapshot],
+    warnings: list[str],
+    skip_album_reads: list[bool],
+) -> AssetMetadataSnapshot:
+    if asset_id in snapshot_cache:
+        cached = snapshot_cache[asset_id]
+        if rank is not None and cached.rank != rank:
+            return AssetMetadataSnapshot(
+                asset_id=cached.asset_id,
+                is_favorite=cached.is_favorite,
+                album_ids=list(cached.album_ids),
+                album_names=dict(cached.album_names),
+                tag_ids=list(cached.tag_ids),
+                tag_names=dict(cached.tag_names),
+                description=cached.description,
+                rating=cached.rating,
+                latitude=cached.latitude,
+                longitude=cached.longitude,
+                rank=rank,
+            )
+        return cached
+
+    asset_obj: ImmichAsset | None = None
+    if client is not None:
+        try:
+            asset_obj = await client.get_asset(asset_id)
+        except ImmichPermissionError:
+            if strict:
+                raise
+            warnings.append(
+                f"Could not read live metadata for {asset_id}: API key lacks asset.read permission (HTTP 403)."
+            )
+        except ImmichApiError as exc:
+            if exc.status_code != 404 or strict:
+                raise
+            warnings.append(
+                f"Could not read live metadata for {asset_id} (HTTP 404); falling back to cached state."
+            )
+
+    if asset_obj is not None:
+        snap = _coerce_metadata_snapshot(asset_obj)
+    elif db_row is not None:
+        raw_meta: dict[str, Any] = {}
+        raw_json = db_row.get("raw_meta_json")
+        if isinstance(raw_json, str) and raw_json:
+            try:
+                parsed = json.loads(raw_json)
+                if isinstance(parsed, dict):
+                    raw_meta = parsed
+            except ValueError:
+                raw_meta = {}
+        snap = _coerce_metadata_snapshot(
+            {
+                **raw_meta,
+                "asset_id": asset_id,
+                "is_favorite": bool(db_row.get("is_favorite", raw_meta.get("isFavorite", False))),
+            }
+        )
+    else:
+        snap = AssetMetadataSnapshot(asset_id=asset_id)
+
+    if client is not None and not skip_album_reads[0]:
+        try:
+            albums = await client.list_asset_albums(asset_id)
+            snap.album_ids = [a.id for a in albums]
+            snap.album_names = {a.id: a.album_name for a in albums}
+        except ImmichPermissionError:
+            if strict:
+                raise
+            skip_album_reads[0] = True
+            warnings.append(
+                "Skipped album lookup for metadata merge: API key lacks album.read permission (HTTP 403)."
+            )
+        except ImmichApiError as exc:
+            if exc.status_code not in (404, 405, 501) or strict:
+                raise
+            skip_album_reads[0] = True
+            warnings.append(
+                f"Skipped album lookup for metadata merge: GET /albums?assetId returned HTTP {exc.status_code}."
+            )
+
+    snap.rank = rank
+    snapshot_cache[asset_id] = snap
+    return snap
+
+
+async def _preserve_winner_metadata_for_groups(
+    db: TriageDB,
+    client: ImmichClient | None,
+    group_targets: list[dict[str, Any]],
+    *,
+    exclude_album_names: tuple[str, ...],
+    exclude_album_ids: tuple[str, ...] = (),
+    dry_run: bool,
+    strict: bool = False,
+    rows_by_id: dict[str, dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any]], list[str]]:
+    """Plan and (in live mode) execute winner metadata merges before archiving/trashing losers."""
+    plans: list[dict[str, Any]] = []
+    results: list[dict[str, Any]] = []
+    details_by_loser: dict[str, dict[str, Any]] = {}
+    all_warnings: list[str] = []
+    snapshot_cache: dict[str, AssetMetadataSnapshot] = {}
+    skip_album_reads = [False]
+    local_rows = dict(rows_by_id or {})
+    if client is None:
+        needed_ids = [
+            aid
+            for grp in group_targets
+            for aid in (str(grp["winner_asset_id"]), *(str(x) for x in grp["loser_asset_ids"]))
+            if aid not in local_rows or "raw_meta_json" not in local_rows[aid]
+        ]
+        if needed_ids:
+            local_rows.update(await db.get_assets_by_ids(needed_ids))
+
+    for grp in group_targets:
+        gid = str(grp["group_id"])
+        winner_id = str(grp["winner_asset_id"])
+        loser_ids = [str(lid) for lid in grp["loser_asset_ids"]]
+        loser_ranks: dict[str, int] = grp.get("loser_ranks") or {}
+        if not loser_ids:
+            continue
+
+        fetch_warnings: list[str] = []
+        winner_snap = await _fetch_asset_metadata_snapshot(
+            client,
+            winner_id,
+            db_row=local_rows.get(winner_id),
+            rank=1,
+            strict=strict,
+            snapshot_cache=snapshot_cache,
+            warnings=fetch_warnings,
+            skip_album_reads=skip_album_reads,
+        )
+        loser_snaps: list[AssetMetadataSnapshot] = []
+        for idx, lid in enumerate(loser_ids, start=2):
+            loser_snaps.append(
+                await _fetch_asset_metadata_snapshot(
+                    client,
+                    lid,
+                    db_row=local_rows.get(lid),
+                    rank=loser_ranks.get(lid, idx),
+                    strict=strict,
+                    snapshot_cache=snapshot_cache,
+                    warnings=fetch_warnings,
+                    skip_album_reads=skip_album_reads,
+                )
+            )
+
+        plan = plan_metadata_merge(
+            winner_snap,
+            loser_snaps,
+            exclude_album_names=exclude_album_names,
+            exclude_album_ids=exclude_album_ids,
+            group_id=gid,
+        )
+        if fetch_warnings:
+            plan.warnings = list(dict.fromkeys([*fetch_warnings, *plan.warnings]))
+
+        outcome = await apply_metadata_merge(
+            client,
+            plan,
+            dry_run=dry_run,
+            strict=strict,
+            db=db,
+        )
+        plans.append(plan.to_dict())
+        results.append(outcome)
+        all_warnings.extend(outcome["warnings"])
+
+        log_merge_entry = {
+            "group_id": gid,
+            "winner_asset_id": winner_id,
+            "album_ids": list(plan.album_ids if dry_run else outcome["album_ids"]),
+            "tag_ids": list(plan.tag_ids if dry_run else outcome["tag_ids"]),
+            "promoted_favorite": bool(plan.promoted_favorite if dry_run else outcome["promoted_favorite"]),
+            "copied_description": (
+                plan.copied_description if dry_run else outcome["copied_description"]
+            ),
+            "copied_rating": plan.copied_rating if dry_run else outcome["copied_rating"],
+            "copied_latitude": plan.copied_latitude if dry_run else outcome["copied_latitude"],
+            "copied_longitude": plan.copied_longitude if dry_run else outcome["copied_longitude"],
+        }
+        for lid in loser_ids:
+            details_by_loser[lid] = log_merge_entry
+
+    return plans, results, details_by_loser, list(dict.fromkeys(all_warnings))
+
+
+async def preview_burst_metadata_merge(
+    db: TriageDB,
+    client: ImmichClient | None,
+    *,
+    group_id: str,
+    loser_ids: list[str] | None = None,
+    exclude_album_names: tuple[str, ...] = ("Triage: Review",),
+) -> dict[str, Any] | None:
+    """Compute a read-only pre-cull metadata merge preview for one burst group and each loser card."""
+    grp = await db.get_burst_group_members(group_id)
+    if grp is None:
+        return None
+    winner_id = str(grp["winner_asset_id"])
+    all_losers = list(grp["loser_asset_ids"])
+    if loser_ids is not None:
+        wanted = {str(lid).strip() for lid in loser_ids if str(lid).strip()}
+        target_losers = [lid for lid in all_losers if lid in wanted]
+    else:
+        target_losers = all_losers
+
+    if not target_losers:
+        empty_plan = MetadataMergePlan(winner_asset_id=winner_id, loser_asset_ids=[], group_id=group_id)
+        return {
+            "group_id": group_id,
+            "winner_asset_id": winner_id,
+            "plan": empty_plan.to_dict(),
+            "per_loser": {},
+            "warnings": [],
+        }
+
+    local_rows = await db.get_assets_by_ids([winner_id, *target_losers])
+    snapshot_cache: dict[str, AssetMetadataSnapshot] = {}
+    skip_album_reads = [False]
+    fetch_warnings: list[str] = []
+
+    winner_snap = await _fetch_asset_metadata_snapshot(
+        client,
+        winner_id,
+        db_row=local_rows.get(winner_id),
+        rank=1,
+        strict=False,
+        snapshot_cache=snapshot_cache,
+        warnings=fetch_warnings,
+        skip_album_reads=skip_album_reads,
+    )
+    loser_ranks: dict[str, int] = grp.get("loser_ranks") or {}
+    loser_snaps: list[AssetMetadataSnapshot] = []
+    for idx, lid in enumerate(target_losers, start=2):
+        loser_snaps.append(
+            await _fetch_asset_metadata_snapshot(
+                client,
+                lid,
+                db_row=local_rows.get(lid),
+                rank=loser_ranks.get(lid, idx),
+                strict=False,
+                snapshot_cache=snapshot_cache,
+                warnings=fetch_warnings,
+                skip_album_reads=skip_album_reads,
+            )
+        )
+
+    plan = plan_metadata_merge(
+        winner_snap,
+        loser_snaps,
+        exclude_album_names=exclude_album_names,
+        group_id=group_id,
+    )
+    if fetch_warnings:
+        plan.warnings = list(dict.fromkeys([*fetch_warnings, *plan.warnings]))
+
+    # Compute per-loser contributions relative to winner so individual cards can show exact transfer badges.
+    per_loser: dict[str, dict[str, Any]] = {}
+    for lsnap in loser_snaps:
+        single_plan = plan_metadata_merge(
+            winner_snap,
+            [lsnap],
+            exclude_album_names=exclude_album_names,
+            group_id=group_id,
+        )
+        contrib: dict[str, Any] = {
+            "favorite": bool(single_plan.promoted_favorite),
+            "album_names": list(single_plan.album_names),
+            "tag_names": list(single_plan.tag_names),
+            "description": (
+                single_plan.copied_description
+                if plan.copied_description_from == lsnap.asset_id
+                else None
+            ),
+            "rating": (
+                single_plan.copied_rating
+                if plan.copied_rating_from == lsnap.asset_id
+                else None
+            ),
+            "has_location": bool(
+                plan.copied_location_from == lsnap.asset_id
+                and single_plan.copied_latitude is not None
+                and single_plan.copied_longitude is not None
+            ),
+        }
+        contrib["has_transfers"] = bool(
+            contrib["favorite"]
+            or contrib["album_names"]
+            or contrib["tag_names"]
+            or contrib["description"] is not None
+            or contrib["rating"] is not None
+            or contrib["has_location"]
+        )
+        per_loser[lsnap.asset_id] = contrib
+
+    return {
+        "group_id": group_id,
+        "winner_asset_id": winner_id,
+        "plan": plan.to_dict(),
+        "per_loser": per_loser,
+        "warnings": list(plan.warnings),
+    }
 
 
 @dataclass(slots=True)
@@ -125,7 +926,7 @@ class _StackPlan:
 
 
 def _is_raw_filename(file_name: str | None) -> bool:
-    return bool(file_name and Path(file_name).suffix.lower() in _RAW_EXTENSIONS)
+    return is_raw_filename(file_name)
 
 
 def _collect_live_photo_warnings(
@@ -389,6 +1190,7 @@ async def _run_tier2_focus_tiebreakers(
     client: ImmichClient,
     settings: TriageSettings,
     *,
+    raw_jpeg_preference: str = "auto",
     emit: Callable[[str], None] | None = None,
 ) -> tuple[list[BurstGroupRecord], int, int]:
     """Invoke Tier-2 full-res ROI Tenengrad/PSF focus tiebreaker strictly when top-2 gap < threshold."""
@@ -401,6 +1203,14 @@ async def _run_tier2_focus_tiebreakers(
         should_run, gap = needs_tier2_tiebreaker(group, score_gap_threshold=threshold)
         if not should_run:
             continue
+        if raw_jpeg_preference in ("raw", "jpeg") and len(group.members) >= 2:
+            f0 = (asset_lookup.get(group.members[0].asset_id) or {}).get("original_file_name")
+            f1 = (asset_lookup.get(group.members[1].asset_id) or {}).get("original_file_name")
+            if (is_raw_filename(f0) and is_jpeg_filename(f1)) or (
+                is_jpeg_filename(f0) and is_raw_filename(f1)
+            ):
+                # Do not override an explicit --prefer-raw / --prefer-jpeg primary decision via focus swap.
+                continue
         qualifying[idx] = gap
         for member in group.members[:2]:
             if member.asset_id not in seen_ids:
@@ -729,6 +1539,10 @@ async def run_scan(
     include_archived: bool = False,
     with_stacked: bool = False,
     best_eyes_composite: bool | None = None,
+    preserve_metadata: bool | None = None,
+    strict_metadata: bool = False,
+    raw_jpeg_preference: str | None = None,
+    pair_raw_jpeg: bool | None = None,
     use_executor: bool = False,
     progress_cb: Callable[[str], None] | None = None,
     client_override: ImmichClient | None = None,
@@ -738,6 +1552,19 @@ async def run_scan(
         raise ValueError(
             f"Unsupported --on-existing-stack policy {on_existing_stack!r}. Must be 'skip' or 'merge'."
         )
+    effective_raw_pref = (
+        settings.raw_jpeg_preference
+        if raw_jpeg_preference is None
+        else raw_jpeg_preference.strip().lower()
+    )
+    if effective_raw_pref not in VALID_RAW_JPEG_PREFERENCES:
+        raise ValueError(
+            f"Unsupported raw_jpeg_preference {effective_raw_pref!r}. "
+            f"Must be one of {sorted(VALID_RAW_JPEG_PREFERENCES)}."
+        )
+    effective_pair_raw_jpeg = (
+        settings.pair_raw_jpeg if pair_raw_jpeg is None else bool(pair_raw_jpeg)
+    )
     if stack_bursts and archive_losers:
         raise ValueError(
             "Cannot combine --stack-bursts and --archive-losers in one scan: choose "
@@ -917,12 +1744,15 @@ async def run_scan(
                 duplicates,
                 window_seconds=settings.burst_window_seconds,
                 clip_threshold=settings.burst_clip_threshold,
+                raw_jpeg_preference=effective_raw_pref,
+                pair_raw_jpeg=effective_pair_raw_jpeg,
             )
             groups, tier2_tiebreakers_run, tier2_swaps = await _run_tier2_focus_tiebreakers(
                 groups,
                 asset_lookup,
                 client,
                 settings,
+                raw_jpeg_preference=effective_raw_pref,
                 emit=_emit,
             )
             groups = await db.replace_burst_groups(groups)
@@ -963,6 +1793,10 @@ async def run_scan(
             stack_skip_reasons: dict[str, int] = {}
             stack_results: list[dict[str, Any]] = []
             live_photo_warnings: list[str] = []
+            metadata_merge_plans: list[dict[str, Any]] = []
+            metadata_merges: list[dict[str, Any]] = []
+            metadata_merges_applied = 0
+            metadata_merge_warnings: list[str] = []
 
             live_photo_assets = sum(
                 1 for r in scored_rows if r.get("live_photo_video_id")
@@ -991,15 +1825,78 @@ async def run_scan(
                         details={"album_name": settings.review_album_name},
                     )
 
+            effective_preserve_metadata = (
+                settings.preserve_metadata
+                if preserve_metadata is None
+                else bool(preserve_metadata)
+            )
             if archive_losers and loser_ids:
                 archived_count = len(loser_ids)
                 _, lp_warns = _collect_live_photo_warnings(asset_lookup, loser_ids)
                 live_photo_warnings.extend(lp_warns)
+
+                details_by_loser: dict[str, dict[str, Any]] = {}
+                if effective_preserve_metadata:
+                    group_targets = [
+                        {
+                            "group_id": g.group_id,
+                            "winner_asset_id": g.winner_asset_id,
+                            "loser_asset_ids": [
+                                m.asset_id
+                                for m in sorted(g.members, key=lambda x: x.rank)
+                                if not m.is_winner
+                            ],
+                            "loser_ranks": {
+                                m.asset_id: m.rank for m in g.members if not m.is_winner
+                            },
+                        }
+                        for g in active_groups
+                    ]
+                    (
+                        metadata_merge_plans,
+                        metadata_merges,
+                        details_by_loser,
+                        metadata_merge_warnings,
+                    ) = await _preserve_winner_metadata_for_groups(
+                        db,
+                        client,
+                        group_targets,
+                        exclude_album_names=(settings.review_album_name,),
+                        exclude_album_ids=(staged_album_id,) if staged_album_id else (),
+                        dry_run=dry_run,
+                        strict=strict_metadata,
+                        rows_by_id=asset_lookup,
+                    )
+                    metadata_merges_applied = sum(
+                        1 for outcome in metadata_merges if outcome.get("applied")
+                    )
+
                 if not dry_run:
                     await client.archive_assets(loser_ids)
-                    await db.record_actions(loser_ids, "archive", dry_run=False)
+
+                archive_batch_ts = utc_now_iso()
+                if details_by_loser:
+                    for lid in loser_ids:
+                        merge_entry = details_by_loser.get(lid)
+                        row_details = (
+                            {**merge_entry, "metadata_merge": merge_entry}
+                            if merge_entry is not None
+                            else None
+                        )
+                        await db.record_actions(
+                            [lid],
+                            "archive",
+                            dry_run=dry_run,
+                            details=row_details,
+                            executed_at=archive_batch_ts,
+                        )
                 else:
-                    await db.record_actions(loser_ids, "archive", dry_run=True)
+                    await db.record_actions(
+                        loser_ids,
+                        "archive",
+                        dry_run=dry_run,
+                        executed_at=archive_batch_ts,
+                    )
 
             if stack_bursts and active_groups:
                 local_by_stack: dict[str, list[dict[str, Any]]] = {}
@@ -1162,6 +2059,10 @@ async def run_scan(
                 tier2_swaps=tier2_swaps,
                 composites_created=composites_created,
                 composite_results=composite_results,
+                metadata_merge_plans=metadata_merge_plans,
+                metadata_merges=metadata_merges,
+                metadata_merges_applied=metadata_merges_applied,
+                metadata_merge_warnings=metadata_merge_warnings,
             )
         except Exception as exc:
             await db.record_scan_run(
@@ -1192,6 +2093,8 @@ async def execute_triage_action(
     dry_run: bool = False,
     confirm_trash: bool = False,
     on_existing_stack: str = "merge",
+    preserve_metadata: bool = True,
+    strict_metadata: bool = False,
 ) -> dict[str, Any]:
     """Apply a user triage decision (keep, quarantine, archive, restore, trash, stack) safely."""
     clean_ids = list(dict.fromkeys(str(aid).strip() for aid in asset_ids if str(aid).strip()))
@@ -1262,6 +2165,10 @@ async def execute_triage_action(
         }
 
     album_id: str | None = None
+    merge_plans: list[dict[str, Any]] = []
+    merge_results: list[dict[str, Any]] = []
+    details_by_loser: dict[str, dict[str, Any]] = {}
+
     if action in ("archive", "trash"):
         stacked_hits = sum(1 for aid in clean_ids if (rows_by_id.get(aid) or {}).get("stack_id"))
         if stacked_hits > 0:
@@ -1269,11 +2176,33 @@ async def execute_triage_action(
                 f"{stacked_hits} selected asset(s) belong to an existing Immich stack; "
                 "sibling stack members are left untouched."
             )
-    if not dry_run and action != "keep":
-        if client is None:
-            raise ValueError(
-                f"Cannot execute remote action {action!r} without Immich URL and API key configured."
+
+    if not dry_run and action != "keep" and client is None:
+        raise ValueError(
+            f"Cannot execute remote action {action!r} without Immich URL and API key configured."
+        )
+
+    if action in ("archive", "trash") and preserve_metadata:
+        group_targets = await db.find_burst_winners_for_losers(clean_ids)
+        if group_targets:
+            (
+                merge_plans,
+                merge_results,
+                details_by_loser,
+                merge_warnings,
+            ) = await _preserve_winner_metadata_for_groups(
+                db,
+                client,
+                group_targets,
+                exclude_album_names=(album_name,),
+                dry_run=dry_run,
+                strict=strict_metadata,
+                rows_by_id=rows_by_id,
             )
+            warnings.extend(merge_warnings)
+
+    if not dry_run and action != "keep":
+        assert client is not None
         if action == "quarantine":
             album = await client.ensure_album_and_add(album_name, clean_ids)
             album_id = album.id
@@ -1284,21 +2213,39 @@ async def execute_triage_action(
         elif action == "trash":
             await client.trash_assets(clean_ids, confirm=True)
 
-    action_details: dict[str, Any] | None = None
-    if action == "quarantine" or lp_count:
-        action_details = {}
-        if action == "quarantine":
-            action_details["album_name"] = album_name
-        if lp_count:
-            action_details["live_photo_companion_count"] = lp_count
-    await db.record_actions(
-        clean_ids,
-        action,
-        album_id=album_id,
-        dry_run=dry_run,
-        details=action_details,
-    )
-    return {
+    base_details: dict[str, Any] = {}
+    if action == "quarantine":
+        base_details["album_name"] = album_name
+    if lp_count:
+        base_details["live_photo_companion_count"] = lp_count
+
+    action_ts = utc_now_iso()
+    if details_by_loser:
+        for aid in clean_ids:
+            row_details = dict(base_details)
+            merge_entry = details_by_loser.get(aid)
+            if merge_entry is not None:
+                row_details.update(merge_entry)
+                row_details["metadata_merge"] = merge_entry
+            await db.record_actions(
+                [aid],
+                action,
+                album_id=album_id,
+                dry_run=dry_run,
+                details=row_details or None,
+                executed_at=action_ts,
+            )
+    else:
+        await db.record_actions(
+            clean_ids,
+            action,
+            album_id=album_id,
+            dry_run=dry_run,
+            details=base_details or None,
+            executed_at=action_ts,
+        )
+
+    response: dict[str, Any] = {
         "action": action,
         "count": len(clean_ids),
         "asset_ids": clean_ids,
@@ -1307,6 +2254,11 @@ async def execute_triage_action(
         "live_photo_companion_count": lp_count,
         "warnings": list(dict.fromkeys(warnings)),
     }
+    if action in ("archive", "trash"):
+        response["preserve_metadata"] = preserve_metadata
+        response["metadata_merge_plan"] = merge_plans
+        response["metadata_merges"] = merge_results
+    return response
 
 
 def _empty_undo_result(action: str, dry_run: bool) -> dict[str, Any]:
@@ -1332,9 +2284,10 @@ async def undo_last_action(
     *,
     action: str = "auto",
     dry_run: bool = False,
+    batch_timestamp: str | None = None,
     client_override: ImmichClient | None = None,
 ) -> dict[str, Any]:
-    """Roll back the most recent live archive and/or stack batch cleanly."""
+    """Roll back the most recent (or a specifically selected) live archive and/or stack batch cleanly."""
     if action not in VALID_UNDO_ACTIONS:
         raise ValueError(
             f"Unsupported undo action {action!r}. Must be one of {sorted(VALID_UNDO_ACTIONS)}."
@@ -1344,12 +2297,12 @@ async def undo_last_action(
 
     async with TriageDB(settings.db_path) as db:
         archive_batch = (
-            await db.get_latest_undoable_batch()
+            await db.get_latest_undoable_batch(executed_at=batch_timestamp)
             if action in ("archive", "all", "auto")
             else None
         )
         stack_batch = (
-            await db.get_latest_undoable_stack_batch()
+            await db.get_latest_undoable_stack_batch(executed_at=batch_timestamp)
             if action in ("stack", "all", "auto")
             else None
         )

@@ -26,6 +26,15 @@ class MockAssetsUpdate(BaseModel):
     isFavorite: bool | None = None
 
 
+class MockSingleAssetUpdate(BaseModel):
+    isFavorite: bool | None = None
+    description: str | None = None
+    rating: int | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    visibility: str | None = None
+
+
 class MockAssetsDelete(BaseModel):
     ids: list[str]
     force: bool = False
@@ -49,11 +58,25 @@ class MockImmichState:
     duplicate_groups: list[dict[str, Any]] = field(default_factory=list)
     albums: list[dict[str, Any]] = field(default_factory=list)
     album_assets: dict[str, list[str]] = field(default_factory=dict)
+    tags: dict[str, dict[str, Any]] = field(default_factory=dict)
+    tag_assets: dict[str, list[str]] = field(default_factory=dict)
     stacks: dict[str, dict[str, Any]] = field(default_factory=dict)
+    server_version: dict[str, int] = field(default_factory=lambda: {"major": 4, "minor": 0, "patch": 1})
+    server_features: dict[str, bool] | None = field(
+        default_factory=lambda: {
+            "duplicateDetection": True,
+            "facialRecognition": True,
+            "search": True,
+            "sidecar": True,
+            "trash": True,
+            "ocr": True,
+        }
+    )
     recorded_requests: list[tuple[str, str, Any]] = field(default_factory=list)
     require_v3_filter: bool = False
     allow_patch_assets: bool = True
     allow_put_assets: bool = True
+    allow_tags_write: bool = True
     hide_non_primary_stacked: bool = False
     fail_next_rate_limit: int = 0
     user_email: str = "owner@immich.local"
@@ -103,7 +126,13 @@ def create_mock_immich_app(state: MockImmichState) -> FastAPI:
 
     @app.get("/api/server/version")
     async def version() -> dict[str, int]:
-        return {"major": 3, "minor": 4, "patch": 2}
+        return dict(state.server_version)
+
+    @app.get("/api/server/features")
+    async def server_features() -> dict[str, bool]:
+        if state.server_features is None:
+            raise HTTPException(status_code=404, detail="Not found")
+        return dict(state.server_features)
 
     @app.get("/api/users/me")
     async def users_me(x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
@@ -146,7 +175,11 @@ def create_mock_immich_app(state: MockImmichState) -> FastAPI:
 
         filter_obj = body.get("filter") or {}
         req_type = (filter_obj.get("type") or {}).get("eq") or body.get("type")
-        req_vis = (filter_obj.get("visibility") or {}).get("eq") or body.get("visibility")
+        vis_filter = filter_obj.get("visibility") or {}
+        req_vis = vis_filter.get("eq") or body.get("visibility")
+        req_vis_ne = vis_filter.get("ne")
+        trashed_filter = filter_obj.get("trashedAt")
+        filter_non_trashed = isinstance(trashed_filter, dict) and trashed_filter.get("eq") is None
         req_albums = (filter_obj.get("albumIds") or {}).get("any") or body.get("albumIds")
         allowed_by_album: set[str] | None = None
         if req_albums:
@@ -158,9 +191,10 @@ def create_mock_immich_app(state: MockImmichState) -> FastAPI:
         filtered = [
             a
             for a in state.assets
-            if not a.get("isTrashed", False)
+            if (not a.get("isTrashed", False) if (filter_non_trashed or not filter_obj) else True)
             and (not req_type or a.get("type") == req_type)
             and (not req_vis or a.get("visibility", "timeline") == req_vis)
+            and (not req_vis_ne or a.get("visibility", "timeline") != req_vis_ne)
             and (allowed_by_album is None or a.get("id") in allowed_by_album)
             and (
                 not state.hide_non_primary_stacked
@@ -236,12 +270,116 @@ def create_mock_immich_app(state: MockImmichState) -> FastAPI:
             raise HTTPException(status_code=404, detail="Thumbnail not found")
         return Response(content=data, media_type="image/jpeg")
 
-    @app.get("/api/albums")
-    async def list_albums(x_api_key: str | None = Header(default=None)) -> list[dict[str, Any]]:
+    def _asset_with_tags(asset: dict[str, Any]) -> dict[str, Any]:
+        aid = asset["id"]
+        attached_tags: list[dict[str, Any]] = []
+        seen_tids: set[str] = set()
+        for existing_tag in asset.get("tags") or []:
+            if isinstance(existing_tag, dict) and existing_tag.get("id"):
+                tid = str(existing_tag["id"])
+                if tid not in seen_tids:
+                    seen_tids.add(tid)
+                    attached_tags.append(dict(existing_tag))
+        for tid, member_ids in state.tag_assets.items():
+            if aid in member_ids and tid not in seen_tids:
+                seen_tids.add(tid)
+                tinfo = state.tags.get(tid) or {"id": tid, "name": tid, "value": tid}
+                attached_tags.append(dict(tinfo))
+        return {**asset, "tags": attached_tags}
+
+    @app.get("/api/assets/{asset_id}")
+    async def get_asset(
+        asset_id: str,
+        x_api_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
         _auth(x_api_key)
+        _sync_stacks_to_assets()
+        state.recorded_requests.append(("GET", f"/api/assets/{asset_id}", None))
+        for asset in state.assets:
+            if asset["id"] == asset_id:
+                return _asset_with_tags(asset)
+        raise HTTPException(status_code=404, detail="Asset not found")
+
+    def _apply_single_update(method: str, asset_id: str, body: MockSingleAssetUpdate) -> dict[str, Any]:
+        state.recorded_requests.append((method, f"/api/assets/{asset_id}", body.model_dump(exclude_unset=True)))
+        for asset in state.assets:
+            if asset["id"] == asset_id:
+                if body.isFavorite is not None:
+                    asset["isFavorite"] = body.isFavorite
+                if "description" in body.model_fields_set:
+                    exif = asset.setdefault("exifInfo", {})
+                    exif["description"] = body.description
+                if "rating" in body.model_fields_set:
+                    exif = asset.setdefault("exifInfo", {})
+                    exif["rating"] = body.rating
+                if "latitude" in body.model_fields_set:
+                    exif = asset.setdefault("exifInfo", {})
+                    exif["latitude"] = body.latitude
+                if "longitude" in body.model_fields_set:
+                    exif = asset.setdefault("exifInfo", {})
+                    exif["longitude"] = body.longitude
+                if body.visibility is not None:
+                    asset["visibility"] = body.visibility
+                    asset["isArchived"] = body.visibility == "archive"
+                return _asset_with_tags(asset)
+        raise HTTPException(status_code=404, detail="Asset not found")
+
+    @app.patch("/api/assets/{asset_id}")
+    async def patch_single_asset(
+        asset_id: str,
+        body: MockSingleAssetUpdate,
+        x_api_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _auth(x_api_key)
+        if not state.allow_patch_assets:
+            raise HTTPException(status_code=405, detail="PATCH /assets/{id} disabled in legacy mode")
+        return _apply_single_update("PATCH", asset_id, body)
+
+    @app.put("/api/assets/{asset_id}")
+    async def put_single_asset(
+        asset_id: str,
+        body: MockSingleAssetUpdate,
+        x_api_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _auth(x_api_key)
+        if not state.allow_put_assets:
+            raise HTTPException(status_code=405, detail="PUT /assets/{id} disabled")
+        return _apply_single_update("PUT", asset_id, body)
+
+    @app.put("/api/tags/{tag_id}/assets")
+    async def tag_assets(
+        tag_id: str,
+        body: MockBulkIds,
+        x_api_key: str | None = Header(default=None),
+    ) -> list[dict[str, Any]]:
+        _auth(x_api_key)
+        state.recorded_requests.append(("PUT", f"/api/tags/{tag_id}/assets", body.model_dump()))
+        if not state.allow_tags_write:
+            raise HTTPException(status_code=403, detail="Forbidden: missing tag.asset scope")
+        members = state.tag_assets.setdefault(tag_id, [])
+        existing = set(members)
+        results: list[dict[str, Any]] = []
+        for aid in body.ids:
+            if aid in existing:
+                results.append({"id": aid, "success": False, "error": "duplicate"})
+            else:
+                members.append(aid)
+                existing.add(aid)
+                results.append({"id": aid, "success": True})
+        return results
+
+    @app.get("/api/albums")
+    async def list_albums(
+        assetId: str | None = Query(default=None),
+        x_api_key: str | None = Header(default=None),
+    ) -> list[dict[str, Any]]:
+        _auth(x_api_key)
+        if assetId is not None:
+            state.recorded_requests.append(("GET", f"/api/albums?assetId={assetId}", None))
         return [
             {**alb, "assetCount": len(state.album_assets.get(alb["id"], []))}
             for alb in state.albums
+            if assetId is None or assetId in state.album_assets.get(alb["id"], [])
         ]
 
     @app.post("/api/albums", status_code=201)

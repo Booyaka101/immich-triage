@@ -253,6 +253,11 @@ def make_immich_asset_dto(
     stack_id: str | None = None,
     stack_primary_id: str | None = None,
     stack_asset_count: int | None = None,
+    description: str | None = None,
+    rating: int | None = None,
+    latitude: float | None = None,
+    longitude: float | None = None,
+    tags: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "id": asset_id,
@@ -266,11 +271,13 @@ def make_immich_asset_dto(
         "isArchived": visibility == "archive",
         "isFavorite": is_favorite,
         "isTrashed": False,
+        "trashedAt": None,
         "duplicateId": duplicate_id,
         "livePhotoVideoId": live_photo_video_id,
         "checksum": f"sha1-{asset_id}",
         "width": width,
         "height": height,
+        "tags": list(tags or []),
         "exifInfo": {
             "make": make,
             "model": model,
@@ -278,6 +285,10 @@ def make_immich_asset_dto(
             "exifImageWidth": width,
             "exifImageHeight": height,
             "fileSizeInByte": file_size,
+            "description": description,
+            "rating": rating,
+            "latitude": latitude,
+            "longitude": longitude,
         },
     }
     if stack_id is not None:

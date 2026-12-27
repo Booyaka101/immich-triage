@@ -7,7 +7,7 @@
 <p align="center">
   <a href="#quick-start"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-1-light.svg"><img alt="Quickstart" src=".github/assets/btn-1-dark.svg" height="34"></picture></a>
   &nbsp;&nbsp;
-  <a href="https://github.com/Booyaka101/immich-triage/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg"><img alt="Release v1.3.0" src=".github/assets/btn-2-dark.svg" height="34"></picture></a>
+  <a href="https://github.com/Booyaka101/immich-triage/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg"><img alt="Release v1.4.0" src=".github/assets/btn-2-dark.svg" height="34"></picture></a>
   &nbsp;&nbsp;
   <a href="https://pypi.org/project/immich-triage/"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg"><img alt="PyPI Package" src=".github/assets/btn-3-dark.svg" height="34"></picture></a>
 </p>
@@ -16,7 +16,7 @@
   <a href="https://github.com/Booyaka101/immich-triage/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Booyaka101/immich-triage/ci.yml?branch=main&label=CI&style=flat-square&labelColor=181816&color=1f6f4a"></a>
   <a href="https://pypi.org/project/immich-triage/"><img alt="PyPI" src="https://img.shields.io/pypi/v/immich-triage?label=PyPI&style=flat-square&labelColor=181816&color=c24d2c"></a>
   <img alt="Python" src="https://img.shields.io/badge/Python-3.11_%7C_3.12-5c5a54?style=flat-square&labelColor=181816&color=5c5a54">
-  <img alt="Immich API" src="https://img.shields.io/badge/Immich_API-v2_%7C_v3.2%2B-5c5a54?style=flat-square&labelColor=181816&color=5c5a54">
+  <img alt="Immich API" src="https://img.shields.io/badge/Immich_API-v2_%7C_v3_%7C_v4.0%2B-5c5a54?style=flat-square&labelColor=181816&color=5c5a54">
   <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-5c5a54?style=flat-square&labelColor=181816"></a>
 </p>
 
@@ -70,7 +70,7 @@ cd immich-triage
 pip install -e .
 ```
 
-Set your Immich server URL and API key (needs `asset.read`, `asset.update`, `asset.view`, `duplicate.read`, `album.create`, `albumAsset.create`, `stack.read`, `stack.create`, `stack.delete`, and `asset.delete` if trashing):
+Set your Immich server URL and API key (needs `asset.read`, `asset.update`, `asset.view`, `duplicate.read`, `album.read`, `album.create`, `albumAsset.create`, `stack.read`, `stack.create`, `stack.delete`, plus optional `tag.read` / `tag.asset` for tag preservation and `asset.delete` if trashing):
 
 ```powershell
 $env:IMMICH_URL = "http://localhost:2283"
@@ -116,7 +116,8 @@ immich-triage undo --action stack
   <img alt="immich-triage architecture pipeline" src=".github/assets/pipeline-dark.svg" width="100%">
 </picture>
 
-- **REST-only incremental sync**: Calls `POST /api/search/metadata` (`type="IMAGE"`, supporting both Immich v2 flat params and v3.2+ `filter`/`cursor`) and `GET /api/duplicates`, skipping videos and `hidden`/`locked` assets while caching scores in SQLite by `updatedAt`.
+- **REST-only incremental sync (Immich v4.0+ native)**: Calls `POST /api/search/metadata` with structured v4 `filter` + keyset `cursor`/`nextCursor` first (falling back to legacy v2/v3 flat `page`/`nextPage` only on a page-1 HTTP 400), always sending explicit `trashedAt: {eq: null}` and visibility guards (`timeline` by default, `ne: locked` with `--include-archived`), plus `GET /api/duplicates`, while caching scores in SQLite by `updatedAt`.
+- **Automatic winner metadata preservation & pre-cull preview**: When archiving or trashing burst/duplicate losers (`--preserve-metadata`, enabled by default in CLI, FastAPI `/api/actions`, and the Burst Ranker UI), transfers `isFavorite`, non-quarantine album memberships, tags (degrading gracefully if optional tag scopes are absent), missing description, highest positive Immich v4 star rating (`1..5`), and missing GPS coordinates (`latitude`/`longitude`) onto `KEEP #1` before culling losers. Burst Ranker surfaces live pre-cull transfer badges per loser card, and the `History` drawer lists recent `triage_actions` batches with metadata-merge audit details and selective per-batch rollback.
 - **Subject-aware sharpness & blink QA**: Ranks faces using MediaPipe `FaceLandmarker` (with ONNX Runtime YuNet and OpenCV Haar fallbacks plus an 8x8 foreground top-quartile tile fallback when no faces appear), aligned on a 5-point `FaceLandmarkQA` contract with worst-person eyes-open burst ranking so one blinked subject cannot outrank an open-eyed frame.
 - **Tier-2 full-res tiebreaker & exposure/junk triage**: Fetches `size=fullsize` only for the top 2 frames of close-tie bursts (`score_gap < 8.0`, configurable via `--tier2-score-gap`) for Tenengrad/PSF ROI tiebreaking, and combines `open-clip-torch` zero-shot scores with luminance percentiles, missing camera EXIF (`exifInfo.make == null`), screen aspect ratios, and `-WA` / `Screenshot` heuristics.
 - **Safe bursts, Live Photos & opt-in composites**: Merges Immich duplicates with narrow-timestamp (`<= 10s`) CLIP clusters, preserves `livePhotoVideoId` companion videos untouched, defaults to `--on-existing-stack skip`, supports `immich-triage undo --action stack|archive|all`, and offers an opt-in local Poisson-blended best-eyes composite (`--best-eyes-composite`, saved to `data_dir/composites/`).
@@ -174,15 +175,16 @@ Measured from the 14-image + 1-Live-Photo-video test library dry run below: a 2-
 <details>
 <summary><strong>Full doctor and 14-image dry-run scan outputs</strong></summary>
 
-Example `immich-triage doctor` output (captured on 1.2.1):
+Example `immich-triage doctor` output (captured on 1.4.0):
 
 ```text
-immich-triage 1.2.1 | Python 3.11.9
+immich-triage 1.4.0 | Python 3.11.9
 GPU:        NVIDIA GeForce RTX 4090
 SQLite DB:  OK (C:\Users\you\AppData\Local\ImmichTriage\triage.db)
 Face Model: OK (Ready)
 ONNX Fallb: OK (ort 1.28.0, CPU, model ready)
-Immich API: OK | version=3.4.2 | user=owner@immich.local | duplicate_groups=2
+Immich API: OK | version=4.0.1 | schema=v4_filter | user=owner@immich.local | duplicate_groups=2
+Features:   duplicateDetection=on, facialRecognition=on, search=on, sidecar=on, trash=on, ocr=on
 ```
 
 Example `immich-triage scan --stack-bursts --dry-run` output on the 14-image + 1-Live-Photo-video test library:
@@ -240,6 +242,9 @@ All options work via CLI flags, environment variables, or `data_dir/config.json`
 - `IMMICH_TRIAGE_MEME_THRESHOLD` / `--meme-threshold` (`0.80`), `IMMICH_TRIAGE_JUNK_THRESHOLD` / `--junk-threshold` (`0.72`), `IMMICH_TRIAGE_BLUR_THRESHOLD` / `--blur-threshold` (`0.42`): Classification thresholds (also tunable with `immich-triage calibrate --save`).
 - `IMMICH_TRIAGE_TIER2_SCORE_GAP` / `--tier2-score-gap` (`8.0`): Invoke the Tier-2 full-res ROI focus tiebreaker only when a burst's top-2 score gap is strictly below this threshold.
 - `IMMICH_TRIAGE_BEST_EYES_COMPOSITE` / `--best-eyes-composite`: Opt-in local Poisson-blended best-eyes composite when a burst winner has a blink fixable from another frame (disabled by default).
+- `IMMICH_TRIAGE_PRESERVE_METADATA` / `--preserve-metadata` / `--no-preserve-metadata`: Automatically copy `isFavorite`, non-quarantine album memberships, tags, missing description, highest positive rating (`1..5`), and missing GPS coordinates from culled burst losers onto `KEEP #1` before archiving or trashing (enabled by default).
+- `IMMICH_TRIAGE_RAW_JPEG_PREFERENCE` / `--prefer-raw` / `--prefer-jpeg`: In mixed RAW+JPEG bursts, promote the best RAW or JPEG/HEIC frame to `KEEP #1` (mutually exclusive; default `auto`).
+- `IMMICH_TRIAGE_PAIR_RAW_JPEG` / `--pair-raw-jpeg`: Pair standalone RAW+JPEG files sharing the same filename stem (for example `DSC_0001.DNG` and `DSC_0001.jpg`) into `raw_jpeg_pair` burst groups.
 - Additional `scan` flags: `--burst-window` (`10.0`), `--burst-clip-threshold` (`0.78`), `--batch-size` (`32`), `--concurrency` (`12`), `--stack-bursts`, `--on-existing-stack` (`skip` or `merge`, mutually guarded against `--archive-losers`), `--with-stacked` (include non-primary stacked children in `POST /api/search/metadata`), `--include-archived`, `--limit`, `--rescan`, `--album-name`, `--json`.
 
 </details>
@@ -269,7 +274,9 @@ Immich's built-in duplicate detector groups visually similar shots and defaults 
 
 **Full feature list**
 
-- **Photo-only incremental sync**: Queries `POST /api/search/metadata` with `type="IMAGE"` (supporting both v2 flat parameters and v3.2+ `filter`/`cursor` schemas) and `GET /api/duplicates`, skipping videos as well as `hidden`/`locked` assets. Unchanged assets (`updatedAt` + model key match) are cached in SQLite, while threshold or allowlist changes reclassify cached scores without re-downloading thumbnails.
+- **Photo-only incremental sync (Immich v4.0+ native)**: Queries `POST /api/search/metadata` using structured v4 `filter` + keyset `cursor`/`nextCursor` first (falling back to legacy flat `page`/`nextPage` only on a page-1 HTTP 400) with explicit `trashedAt: {eq: null}` and visibility guards (`timeline` or `ne: locked` when `--include-archived`), plus `GET /api/duplicates`. Distinguishes HTTP 401 (invalid/revoked key) from HTTP 403 (missing scopes) and surfaces server version, search schema mode, and `GET /api/server/features` flags in `immich-triage doctor`. Unchanged assets (`updatedAt` + model key match) are cached in SQLite, while threshold or allowlist changes reclassify cached scores without re-downloading thumbnails.
+- **Winner metadata preservation on cull**: Before archiving or trashing burst/duplicate losers (`--preserve-metadata`, default on), inspects live metadata via `GET /api/assets/{id}` and `GET /api/albums?assetId={id}`, then non-destructively promotes `isFavorite`, adds the winner to loser albums (never copying the triage quarantine album), attaches missing loser tags via `PUT /api/tags/{id}/assets` (degrading gracefully on 403/404 when tag scopes or endpoints are absent), copies the highest-ranked loser's description only when the winner's description is empty/whitespace, promotes the highest positive Immich v4 star rating (`1..5`, never `-1` or `0`) when the winner is unrated or lower-rated, and copies GPS coordinates (`latitude`/`longitude`) when the winner lacks GPS. Runs merges strictly before archiving/trashing, is idempotent on re-runs, computes the exact `metadata_merge_plan` without writes in `--dry-run`, surfaces live pre-cull transfer previews in Burst Ranker (`GET /api/bursts/{group_id}/merge-preview`), and persists transferred fields in `triage_actions.details_json` (inspectable with selective rollback in the `History` drawer via `GET /api/history`).
+- **Optional RAW+JPEG pairing and primary preference**: Pass `--pair-raw-jpeg` to pair standalone RAW+JPEG shots sharing a filename stem (`DSC_0001.DNG` + `DSC_0001.jpg`), and `--prefer-raw` or `--prefer-jpeg` to promote RAW or JPEG as `KEEP #1` in mixed groups.
 - **Subject-aware sharpness**: Uses MediaPipe FaceLandmarker bounding boxes (with ONNX Runtime YuNet and OpenCV Haar fallbacks, plus an 8x8 foreground top-quartile tile fallback when no faces appear) so shallow-DOF portrait or macro bokeh is not penalized as blurry.
 - **Blink detection & worst-person ranking**: Reads MediaPipe FaceLandmarker `eyeBlinkLeft` / `eyeBlinkRight` blendshapes and geometric Eye Aspect Ratio (EAR), or eye-patch gradient/cascade checks under the ONNX YuNet fallback, aligned on sorted per-person `FaceLandmarkQA` (`asset_scores.face_qa_json`). Multi-person bursts rank by worst-person eyes-open and blink status and penalize missing faces.
 - **Tier-2 full-res ROI focus tiebreaker**: Strictly gated by `score_gap < 8.0` (`--tier2-score-gap`) so `size=fullsize` images are fetched only for the top 2 frames of close-tie bursts (never non-bursts, clear winners, or ranks #3+). Computes Tenengrad gradient energy and contrast-invariant Gaussian re-blur PSF sharpness on eye/face/salient ROIs and stores diagnostics in `burst_groups.tiebreaker_json`.

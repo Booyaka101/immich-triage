@@ -9,7 +9,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, Response
@@ -30,6 +30,7 @@ from immich_triage.db import TriageDB
 from immich_triage.pipeline import (
     cleanup_pipeline_resources,
     execute_triage_action,
+    preview_burst_metadata_merge,
     run_scan,
     undo_last_action,
 )
@@ -47,6 +48,7 @@ class ActionRequest(BaseModel):
     album_name: str | None = None
     confirm_trash: bool = False
     on_existing_stack: str = "merge"
+    preserve_metadata: bool = True
 
 
 class ScanRequest(BaseModel):
@@ -57,10 +59,14 @@ class ScanRequest(BaseModel):
     stack_bursts: bool = False
     on_existing_stack: str = "skip"
     with_stacked: bool = False
+    preserve_metadata: bool | None = None
+    raw_jpeg_preference: str | None = None
+    pair_raw_jpeg: bool | None = None
 
 
 class UndoRequest(BaseModel):
     action: str = "auto"
+    batch_timestamp: str | None = None
 
 
 @asynccontextmanager
@@ -70,7 +76,7 @@ async def _translate_immich_errors():
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ImmichAuthError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     except ImmichRateLimitError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
     except (ImmichConnectionError, ImmichApiError, ImmichConfigError) as exc:
@@ -351,6 +357,31 @@ def create_app(
             )
         return {"group_id": group_id, "dismissed_count": len(member_ids)}
 
+    @app.get("/api/bursts/{group_id}/merge-preview")
+    async def burst_merge_preview(
+        group_id: str,
+        loser_ids: Annotated[list[str] | None, Query()] = None,
+    ) -> dict[str, Any]:
+        db: TriageDB = app.state.db
+        client: ImmichClient | None = app.state.client
+        async with _translate_immich_errors():
+            preview = await preview_burst_metadata_merge(
+                db,
+                client,
+                group_id=group_id,
+                loser_ids=loser_ids,
+                exclude_album_names=(settings.review_album_name,),
+            )
+        if preview is None:
+            raise HTTPException(status_code=404, detail=f"Burst group {group_id!r} not found.")
+        return preview
+
+    @app.get("/api/history")
+    async def action_history(limit: int = Query(default=40, ge=1, le=200)) -> dict[str, Any]:
+        db: TriageDB = app.state.db
+        items = await db.list_action_batches(limit=limit)
+        return {"items": items, "total": len(items)}
+
     @app.get("/api/junk")
     async def list_junk(
         category: str = Query(default="all"),
@@ -384,6 +415,7 @@ def create_app(
                 dry_run=effective_dry_run,
                 confirm_trash=body.confirm_trash,
                 on_existing_stack=body.on_existing_stack,
+                preserve_metadata=body.preserve_metadata,
             )
 
     @app.post("/api/undo")
@@ -396,6 +428,7 @@ def create_app(
                 settings,
                 action=norm_action,
                 dry_run=effective_dry_run,
+                batch_timestamp=body.batch_timestamp,
                 client_override=client,
             )
 
@@ -422,6 +455,9 @@ def create_app(
                     stack_bursts=body.stack_bursts,
                     on_existing_stack=body.on_existing_stack,
                     with_stacked=body.with_stacked,
+                    preserve_metadata=body.preserve_metadata,
+                    raw_jpeg_preference=body.raw_jpeg_preference,
+                    pair_raw_jpeg=body.pair_raw_jpeg,
                     use_executor=True,
                     client_override=client,
                 )
