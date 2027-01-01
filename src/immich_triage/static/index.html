@@ -1029,7 +1029,8 @@
     }
 
     #scan-options-dialog:modal {
-      inline-size: min(460px, 94vw);
+      box-sizing: border-box;
+      inline-size: min(460px, 92vw);
       padding: 1.1rem 1.25rem;
     }
 
@@ -1333,7 +1334,7 @@
         </div>
         <div class="scan-option-row">
           <label for="scan-opt-tier2-gap">Tier-2 score gap</label>
-          <input id="scan-opt-tier2-gap" type="number" min="0" step="0.5" value="8" required>
+          <input id="scan-opt-tier2-gap" type="number" min="0" step="any" value="8" required>
         </div>
         <div>
           <label class="scan-option-check">
@@ -3314,6 +3315,7 @@
     });
     el("scan-options-form").addEventListener("submit", (e) => {
       e.preventDefault();
+      if (!state.immichConfigured || state.scanning) return;
       if (!readScanOptionsForm()) return;
       scanOptionsDialog.close();
       runLibraryScan();
