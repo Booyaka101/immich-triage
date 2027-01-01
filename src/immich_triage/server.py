@@ -8,6 +8,7 @@ import os
 import time
 import uuid
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -62,6 +63,8 @@ class ScanRequest(BaseModel):
     preserve_metadata: bool | None = None
     raw_jpeg_preference: str | None = None
     pair_raw_jpeg: bool | None = None
+    best_eyes_composite: bool | None = None
+    tier2_score_gap: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
 
 
 class UndoRequest(BaseModel):
@@ -204,7 +207,8 @@ async def _serve_preview_image(
     try:
         data = await client.fetch_thumbnail(asset_id, size="preview")
     except ImmichApiError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        status = 502 if 300 <= exc.status_code < 400 else exc.status_code
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
     except (ImmichConnectionError, ImmichAuthError, ImmichRateLimitError) as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -235,7 +239,8 @@ async def _fetch_with_preview_fallback(
                 return None, await _serve_preview_image(
                     asset_id, settings, client, fallback_header="preview"
                 )
-        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        status = 502 if 300 <= exc.status_code < 400 else exc.status_code
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
     except ImmichConnectionError as exc:
         if preview_path.exists():
             return None, _image_response(preview_path.read_bytes(), fallback="preview")
@@ -321,6 +326,10 @@ def create_app(
         data["review_album_name"] = settings.review_album_name
         data["immich_configured"] = app.state.client is not None
         data["preserve_metadata"] = bool(settings.preserve_metadata)
+        data["raw_jpeg_preference"] = settings.raw_jpeg_preference
+        data["pair_raw_jpeg"] = bool(settings.pair_raw_jpeg)
+        data["best_eyes_composite"] = bool(settings.best_eyes_composite)
+        data["tier2_score_gap"] = float(settings.tier2_score_gap_threshold)
         return data
 
     @app.get("/api/bursts")
@@ -451,9 +460,14 @@ def create_app(
             raise HTTPException(status_code=409, detail="A scan is already running.")
         async with lock:
             effective_dry = app.state.dry_run if body.dry_run is None else body.dry_run
+            scan_settings = (
+                replace(settings, tier2_score_gap_threshold=body.tier2_score_gap)
+                if body.tier2_score_gap is not None
+                else settings
+            )
             async with _translate_immich_errors():
                 report = await run_scan(
-                    settings,
+                    scan_settings,
                     dry_run=bool(effective_dry),
                     limit=body.limit,
                     rescan=body.rescan,
@@ -461,6 +475,7 @@ def create_app(
                     stack_bursts=body.stack_bursts,
                     on_existing_stack=body.on_existing_stack,
                     with_stacked=body.with_stacked,
+                    best_eyes_composite=body.best_eyes_composite,
                     preserve_metadata=body.preserve_metadata,
                     raw_jpeg_preference=body.raw_jpeg_preference,
                     pair_raw_jpeg=body.pair_raw_jpeg,
@@ -480,6 +495,7 @@ def create_app(
             "stacks_created": report.stacks_created,
             "stacks_skipped": report.stacks_skipped,
             "stack_skip_reasons": report.stack_skip_reasons,
+            "composites_created": report.composites_created,
             "live_photo_assets": report.live_photo_assets,
             "live_photo_warnings": report.live_photo_warnings,
             "dry_run": report.dry_run,

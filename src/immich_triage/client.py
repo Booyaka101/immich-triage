@@ -306,6 +306,14 @@ def _chunked(items: list[str], size: int = 500) -> list[list[str]]:
     return [items[i : i + size] for i in range(0, len(items), size)]
 
 
+def _should_fallback_patch_to_put(method: str, exc: ImmichApiError) -> bool:
+    """Return True only when a PATCH endpoint is absent on older Immich servers."""
+    return method == "PATCH" and (
+        exc.status_code == 405
+        or (exc.status_code == 404 and "cannot patch" in exc.message.lower())
+    )
+
+
 class ImmichClient:
     """Async REST client targeting Immich API v4.0+ with v2/v3 compatibility."""
 
@@ -336,7 +344,8 @@ class ImmichClient:
                 "Accept": "application/json",
             },
             timeout=httpx.Timeout(timeout),
-            follow_redirects=True,
+            # httpx forwards custom headers like x-api-key across cross-origin redirects.
+            follow_redirects=False,
             transport=transport,
         )
 
@@ -385,6 +394,15 @@ class ImmichClient:
                 raise ImmichConnectionError(
                     f"Could not connect to Immich at {self.api_base}: {exc}"
                 ) from exc
+
+            if response.is_redirect:
+                location = response.headers.get("location", "").strip()
+                target = f" to {location}" if location else ""
+                raise ImmichApiError(
+                    response.status_code,
+                    f"Immich returned a redirect (HTTP {response.status_code}){target} on {method} {path}. "
+                    "Point IMMICH_URL at the final Immich URL; redirects are not followed when sending x-api-key.",
+                )
 
             if response.status_code == 401:
                 detail = _extract_error_message(response)
@@ -730,14 +748,7 @@ class ImmichClient:
         try:
             resp = await self._request(self._single_asset_update_method, path, json=body)
         except ImmichApiError as exc:
-            can_fallback = (
-                self._single_asset_update_method == "PATCH"
-                and (
-                    exc.status_code == 405
-                    or (exc.status_code == 404 and "cannot patch" in exc.message.lower())
-                )
-            )
-            if not can_fallback:
+            if not _should_fallback_patch_to_put(self._single_asset_update_method, exc):
                 raise
             self._single_asset_update_method = "PUT"
             resp = await self._request("PUT", path, json=body)
@@ -907,14 +918,14 @@ class ImmichClient:
         return await self._bulk_asset_update(asset_ids, {"visibility": "timeline"})
 
     async def _bulk_asset_update(self, asset_ids: list[str], extra: dict[str, Any]) -> int:
-        """Update assets via PATCH /assets (Immich v3/v4+), falling back to PUT on v1/v2 servers."""
+        """Update assets via PATCH /assets (Immich v3/v4+), falling back to PUT only on 405 or 404 'Cannot PATCH'."""
         if not asset_ids:
             return 0
         for chunk in _chunked(asset_ids):
             try:
                 await self._request(self._asset_update_method, "/assets", json={"ids": chunk, **extra})
             except ImmichApiError as exc:
-                if self._asset_update_method == "PATCH" and exc.status_code in (404, 405):
+                if _should_fallback_patch_to_put(self._asset_update_method, exc):
                     self._asset_update_method = "PUT"
                     await self._request("PUT", "/assets", json={"ids": chunk, **extra})
                 else:

@@ -1130,3 +1130,269 @@ async def test_ui_loupe_edge_cases_mixed_zero_face_resize_and_archive(tmp_path: 
         server.should_exit = True
         thread.join(timeout=5.0)
         await mock_client.close()
+
+
+@pytest.mark.asyncio
+async def test_scan_options_api_forwarding_stats_defaults_and_redirect_502(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from immich_triage import server as server_mod
+    from immich_triage.pipeline import ScanReport
+
+    settings = resolve_settings(
+        data_dir=tmp_path / "scan_opts",
+        raw_jpeg_preference="raw",
+        pair_raw_jpeg=True,
+        best_eyes_composite=True,
+        tier2_score_gap_threshold=12.5,
+    )
+    captured: list[tuple[object, dict[str, object]]] = []
+
+    async def _fake_run_scan(scan_settings, **kwargs):
+        captured.append((scan_settings, kwargs))
+        return ScanReport(
+            run_id="scan-test-1",
+            started_at="2027-01-01T00:00:00Z",
+            finished_at="2027-01-01T00:00:01Z",
+            total_images=5,
+            newly_scored=3,
+            cached_skipped=2,
+            fetch_errors=0,
+            decode_errors=0,
+            burst_groups=1,
+            burst_losers=2,
+            junk_flagged=1,
+            junk_by_category={"blurry": 1},
+            dry_run=bool(kwargs.get("dry_run", False)),
+            stacks_created=2,
+            composites_created=3,
+        )
+
+    monkeypatch.setattr(server_mod, "run_scan", _fake_run_scan)
+
+    def _redirect(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": "https://other.host/login"})
+
+    redirect_client = ImmichClient(
+        "http://mock.local",
+        "secret-key",
+        transport=httpx.MockTransport(_redirect),
+        max_retries=0,
+    )
+    app = create_app(settings, dry_run=False, client_override=redirect_client)
+
+    with TestClient(app) as client:
+        r_html = client.get("/")
+        assert r_html.status_code == 200
+        for control_id in (
+            "btn-scan-options",
+            "scan-options-dialog",
+            "scan-opt-raw-jpeg",
+            "scan-opt-pair-raw-jpeg",
+            "scan-opt-with-stacked",
+            "scan-opt-rescan",
+            "scan-opt-stack-bursts",
+            "scan-opt-on-existing-stack",
+            "scan-opt-tier2-gap",
+            "scan-opt-best-eyes",
+        ):
+            assert f'id="{control_id}"' in r_html.text
+
+        r_stats = client.get("/api/stats")
+        assert r_stats.status_code == 200
+        stats_json = r_stats.json()
+        assert stats_json["raw_jpeg_preference"] == "raw"
+        assert stats_json["pair_raw_jpeg"] is True
+        assert stats_json["best_eyes_composite"] is True
+        assert stats_json["tier2_score_gap"] == 12.5
+
+        r_bad_gap = client.post("/api/scan", json={"tier2_score_gap": -1.0})
+        assert r_bad_gap.status_code == 422
+
+        r_scan = client.post(
+            "/api/scan",
+            json={
+                "raw_jpeg_preference": "jpeg",
+                "pair_raw_jpeg": False,
+                "best_eyes_composite": True,
+                "tier2_score_gap": 4.5,
+                "stack_bursts": True,
+                "on_existing_stack": "merge",
+                "with_stacked": True,
+                "rescan": True,
+            },
+        )
+        assert r_scan.status_code == 200
+        body = r_scan.json()
+        assert body["stacks_created"] == 2
+        assert body["composites_created"] == 3
+        assert len(captured) == 1
+        scan_settings, scan_kwargs = captured[0]
+        assert scan_settings.tier2_score_gap_threshold == 4.5
+        assert settings.tier2_score_gap_threshold == 12.5
+        assert scan_kwargs["raw_jpeg_preference"] == "jpeg"
+        assert scan_kwargs["pair_raw_jpeg"] is False
+        assert scan_kwargs["best_eyes_composite"] is True
+        assert scan_kwargs["stack_bursts"] is True
+        assert scan_kwargs["on_existing_stack"] == "merge"
+        assert scan_kwargs["with_stacked"] is True
+        assert scan_kwargs["rescan"] is True
+
+        # Redirect from upstream Immich on image proxy becomes 502 instead of bare 302
+        r_img = client.get("/api/image/asset-redir?size=fullsize")
+        assert r_img.status_code == 502
+        assert "IMMICH_URL" in r_img.json()["detail"]
+
+    await redirect_client.close()
+
+
+@pytest.mark.asyncio
+async def test_ui_scan_options_dialog_posts_options_with_playwright(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    playwright_sync = pytest.importorskip("playwright.sync_api")
+    from immich_triage import server as server_mod
+    from immich_triage.pipeline import ScanReport
+
+    settings = resolve_settings(
+        data_dir=tmp_path / "scan_ui_data",
+        raw_jpeg_preference="raw",
+        pair_raw_jpeg=True,
+        best_eyes_composite=False,
+        tier2_score_gap_threshold=12.5,
+    )
+    await _seed_sample_db(settings.db_path, settings.thumbs_dir)
+
+    captured: list[tuple[object, dict[str, object]]] = []
+
+    async def _fake_run_scan(scan_settings, **kwargs):
+        captured.append((scan_settings, kwargs))
+        return ScanReport(
+            run_id="scan-ui-1",
+            started_at="2027-01-01T00:00:00Z",
+            finished_at="2027-01-01T00:00:01Z",
+            total_images=4,
+            newly_scored=2,
+            cached_skipped=2,
+            fetch_errors=0,
+            decode_errors=0,
+            burst_groups=1,
+            burst_losers=1,
+            junk_flagged=1,
+            junk_by_category={"meme": 1},
+            dry_run=bool(kwargs.get("dry_run", False)),
+            stacks_created=2,
+            composites_created=1,
+        )
+
+    monkeypatch.setattr(server_mod, "run_scan", _fake_run_scan)
+
+    mock_state = MockImmichState(assets=[])
+    mock_client = ImmichClient(
+        "http://mock.local",
+        mock_state.api_key,
+        transport=httpx.ASGITransport(app=create_mock_immich_app(mock_state)),
+    )
+    app = create_app(settings, dry_run=False, client_override=mock_client)
+
+    port = _find_free_port()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+
+    deadline = time.time() + 10.0
+    while not server.started and time.time() < deadline:
+        time.sleep(0.05)
+    assert server.started
+
+    def _drive_scan_options() -> None:
+        errors: list[str] = []
+        with playwright_sync.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page(viewport={"width": 1366, "height": 900})
+            page.on("pageerror", lambda err: errors.append(f"pageerror: {err}"))
+            page.on(
+                "console",
+                lambda msg: errors.append(f"console.{msg.type}: {msg.text}")
+                if msg.type == "error"
+                else None,
+            )
+            page.goto(f"http://127.0.0.1:{port}", wait_until="networkidle")
+            page.wait_for_selector("#btn-scan-options")
+
+            # Open Scan Options and verify /api/stats defaults are pre-filled
+            page.click("#btn-scan-options")
+            page.wait_for_selector("#scan-options-dialog[open]")
+            assert page.locator("#scan-opt-raw-jpeg").input_value() == "raw"
+            assert page.locator("#scan-opt-pair-raw-jpeg").is_checked() is True
+            assert page.locator("#scan-opt-tier2-gap").input_value() == "12.5"
+            assert page.locator("#scan-opt-best-eyes").is_checked() is False
+            assert page.locator("#scan-opt-on-existing-stack").is_disabled() is True
+
+            # Customize options, test negative gap validation, then Save & verify persistence
+            page.select_option("#scan-opt-raw-jpeg", "jpeg")
+            page.uncheck("#scan-opt-pair-raw-jpeg")
+            page.check("#scan-opt-with-stacked")
+            page.check("#scan-opt-rescan")
+            page.check("#scan-opt-stack-bursts")
+            assert page.locator("#scan-opt-on-existing-stack").is_disabled() is False
+            page.select_option("#scan-opt-on-existing-stack", "merge")
+            page.check("#scan-opt-best-eyes")
+            page.fill("#scan-opt-tier2-gap", "-1")
+            page.click("#btn-scan-options-save")
+            assert page.locator("#scan-options-dialog").is_visible()
+
+            page.fill("#scan-opt-tier2-gap", "5.5")
+            page.click("#btn-scan-options-save")
+            page.wait_for_function("!document.getElementById('scan-options-dialog').open")
+            assert "tier2 gap: 5.5" in (page.locator("#btn-scan").get_attribute("title") or "")
+
+            # Reopen and click Run Scan -> toast reports stacks_created and composites_created
+            page.click("#btn-scan-options")
+            page.wait_for_selector("#scan-options-dialog[open]")
+            assert page.locator("#scan-opt-raw-jpeg").input_value() == "jpeg"
+            assert page.locator("#scan-opt-tier2-gap").input_value() == "5.5"
+            assert page.locator("#scan-opt-best-eyes").is_checked() is True
+            page.click("#btn-scan-run")
+            page.wait_for_function(
+                "() => (document.querySelector('#toast-announcer')?.textContent || '').includes('composite(s) created')",
+                timeout=5000,
+            )
+            toast = page.locator("#toast-announcer").inner_text()
+            assert "2 stack(s) created" in toast
+            assert "1 composite(s) created" in toast
+
+            browser.close()
+        assert not errors, f"Browser errors occurred: {errors}"
+
+    try:
+        err_box: list[BaseException] = []
+
+        def _runner() -> None:
+            try:
+                _drive_scan_options()
+            except BaseException as exc:  # noqa: BLE001
+                err_box.append(exc)
+
+        pw_thread = threading.Thread(target=_runner)
+        pw_thread.start()
+        pw_thread.join(timeout=45.0)
+        assert not pw_thread.is_alive(), "Playwright scan options test timed out"
+        if err_box:
+            raise err_box[0]
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+        await mock_client.close()
+
+    assert len(captured) == 1
+    scan_settings, scan_kwargs = captured[0]
+    assert scan_settings.tier2_score_gap_threshold == 5.5
+    assert scan_kwargs["raw_jpeg_preference"] == "jpeg"
+    assert scan_kwargs["pair_raw_jpeg"] is False
+    assert scan_kwargs["with_stacked"] is True
+    assert scan_kwargs["rescan"] is True
+    assert scan_kwargs["stack_bursts"] is True
+    assert scan_kwargs["on_existing_stack"] == "merge"
+    assert scan_kwargs["best_eyes_composite"] is True
