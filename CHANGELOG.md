@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.0 - 2027-01-01
+
+API-key redirect protection, strict bulk `PATCH /assets` fallback semantics matching `immich-moments`, and an in-UI Scan Options dialog exposing v1.3/v1.4 scan controls.
+
+- **Reject HTTP redirects on API-key requests (`client.py`, `server.py`)**: Changed `httpx.AsyncClient` to `follow_redirects=False` so custom `x-api-key` headers are never forwarded across cross-origin redirects. `_request()` now fails fast on `response.is_redirect` with `ImmichApiError(status_code, ...)`, naming the redirect `Location` when present and advising users to point `IMMICH_URL` at the final Immich URL. Image proxy endpoints map upstream 3xx redirect errors to HTTP `502` rather than returning bare redirects.
+- **Strict bulk `PATCH /assets` fallback (`client.py`)**: Extracted `_should_fallback_patch_to_put()` and shared it across `patch_asset()` and `_bulk_asset_update()`. Bulk archive/restore calls now fall back to legacy `PUT /assets` only on HTTP `405` or HTTP `404` containing `"cannot patch"`, so missing asset IDs propagate without downgrading the client session to deprecated `PUT`.
+- **Scan Options dialog and `/api/scan` parity (`server.py`, `static/index.html`)**: Extended `ScanRequest` with `best_eyes_composite` and `tier2_score_gap` (validated finite and non-negative, mapped via `dataclasses.replace(settings, tier2_score_gap_threshold=...)`), returned `composites_created` from `POST /api/scan`, and included current defaults (`raw_jpeg_preference`, `pair_raw_jpeg`, `best_eyes_composite`, `tier2_score_gap`) in `GET /api/stats`. Added a compact `Scan Options` dialog next to `Scan Library` covering RAW+JPEG preference (`Auto`, `Prefer RAW`, `Prefer JPEG`), same-stem RAW+JPEG pairing, stacked children, cached rescans, auto-stack bursts (`skip`/`merge`), Tier-2 score gap, and opt-in best-eyes composite, sharing `attachLightDismissFallback()` with the History drawer and reporting `stacks_created` and `composites_created` in completion toasts.
+
 ## 1.4.0 - 2026-12-27
 
 Native Immich v4.0+ REST API compatibility, automatic winner metadata preservation when culling burst losers, pre-cull merge preview badges, in-UI Undo & Action History drawer with selective rollback, and RAW+JPEG pairing/primary preference.
