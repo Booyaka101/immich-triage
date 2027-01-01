@@ -1028,6 +1028,69 @@
       color: var(--text-main);
     }
 
+    #scan-options-dialog:modal {
+      box-sizing: border-box;
+      inline-size: min(460px, 92vw);
+      padding: 1.1rem 1.25rem;
+    }
+
+    #scan-options-dialog h1 {
+      margin: 0 0 0.25rem;
+      font-size: 1.05rem;
+    }
+
+    .scan-options-sub {
+      margin: 0 0 0.9rem;
+      font-size: 0.84rem;
+      color: var(--text-muted);
+    }
+
+    .scan-options-grid {
+      display: grid;
+      gap: 0.65rem;
+      margin-bottom: 1rem;
+    }
+
+    .scan-option-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      font-size: 0.9rem;
+    }
+
+    .scan-option-row select,
+    .scan-option-row input[type="number"] {
+      font: inherit;
+      padding: 0.35rem 0.5rem;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--bg-elevated);
+      color: var(--text-main);
+      min-inline-size: 140px;
+    }
+
+    .scan-option-row input[type="number"] {
+      inline-size: 100px;
+      min-inline-size: 0;
+      text-align: right;
+    }
+
+    .scan-option-check {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      font-size: 0.9rem;
+      cursor: pointer;
+    }
+
+    .scan-option-hint {
+      display: block;
+      font-size: 0.78rem;
+      color: var(--text-muted);
+      margin-inline-start: 1.5rem;
+    }
+
     [hidden] {
       display: none !important;
     }
@@ -1053,6 +1116,7 @@
       <span>Junk: <strong id="stat-junk">0</strong></span>
       <button type="button" id="btn-undo" title="Roll back the most recent live archive or stack batch" disabled>Undo</button>
       <button type="button" id="btn-history" title="Inspect triage action history, metadata merges, and selective rollback">History</button>
+      <button type="button" id="btn-scan-options" title="Configure scan options">Scan Options</button>
       <button type="button" id="btn-scan" title="Run incremental scan">Scan Library</button>
     </div>
   </header>
@@ -1230,6 +1294,64 @@
     </form>
   </dialog>
 
+  <dialog id="scan-options-dialog" closedby="any" aria-labelledby="scan-options-title">
+    <h1 id="scan-options-title">Scan Options</h1>
+    <p class="scan-options-sub">Saved options apply to both Run Scan and one-click Scan Library.</p>
+    <form id="scan-options-form" novalidate>
+      <div class="scan-options-grid">
+        <div class="scan-option-row">
+          <label for="scan-opt-raw-jpeg">RAW+JPEG preference</label>
+          <select id="scan-opt-raw-jpeg" autofocus>
+            <option value="auto">Auto</option>
+            <option value="raw">Prefer RAW</option>
+            <option value="jpeg">Prefer JPEG</option>
+          </select>
+        </div>
+        <label class="scan-option-check">
+          <input id="scan-opt-pair-raw-jpeg" type="checkbox">
+          <span>Pair same-stem RAW+JPEG</span>
+        </label>
+        <label class="scan-option-check">
+          <input id="scan-opt-with-stacked" type="checkbox">
+          <span>Include stacked children</span>
+        </label>
+        <label class="scan-option-check">
+          <input id="scan-opt-rescan" type="checkbox">
+          <span>Rescan cached</span>
+        </label>
+        <div>
+          <label class="scan-option-check">
+            <input id="scan-opt-stack-bursts" type="checkbox">
+            <span>Auto-stack bursts</span>
+          </label>
+          <div class="scan-option-row" style="margin-top: 0.4rem; padding-inline-start: 1.5rem;">
+            <label for="scan-opt-on-existing-stack">On existing stack</label>
+            <select id="scan-opt-on-existing-stack" disabled>
+              <option value="skip">skip</option>
+              <option value="merge">merge</option>
+            </select>
+          </div>
+        </div>
+        <div class="scan-option-row">
+          <label for="scan-opt-tier2-gap">Tier-2 score gap</label>
+          <input id="scan-opt-tier2-gap" type="number" min="0" step="any" value="8" required>
+        </div>
+        <div>
+          <label class="scan-option-check">
+            <input id="scan-opt-best-eyes" type="checkbox">
+            <span>Best-eyes composite (opt-in)</span>
+          </label>
+          <span class="scan-option-hint">Saves local Poisson-blended composites under data_dir/composites/.</span>
+        </div>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" id="btn-scan-options-cancel">Close</button>
+        <button type="button" id="btn-scan-options-save">Save</button>
+        <button type="submit" id="btn-scan-run" class="primary">Run Scan</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="history-dialog" closedby="any" aria-labelledby="history-dialog-title">
     <header class="history-header">
       <h1 id="history-dialog-title">Undo &amp; Action History</h1>
@@ -1263,6 +1385,18 @@
       mergePreviewSeq: 0,
       historySeq: 0,
       stats: null,
+      immichConfigured: false,
+      scanning: false,
+      scanOptions: {
+        raw_jpeg_preference: "auto",
+        pair_raw_jpeg: false,
+        with_stacked: false,
+        rescan: false,
+        stack_bursts: false,
+        on_existing_stack: "skip",
+        tier2_score_gap: 8.0,
+        best_eyes_composite: false,
+      },
     };
 
     const loupe = {
@@ -1375,6 +1509,7 @@
           state.preserveMetadata = stats.preserve_metadata;
           el("chk-preserve-metadata").checked = state.preserveMetadata;
         }
+        applyScanOptionDefaults(stats);
         state.bursts = burstsData.items || [];
         state.burstsTotal = burstsData.total ?? state.bursts.length;
         state.junk = junkData.items || [];
@@ -1395,7 +1530,149 @@
         ? `GPU: ${health.gpu_name || "CUDA"}`
         : "CPU mode";
       el("gpu-badge").textContent = gpuLabel;
-      el("btn-scan").disabled = !health.immich_configured;
+      state.immichConfigured = Boolean(health.immich_configured);
+      syncScanControls();
+    }
+
+    function applyScanOptionDefaults(stats) {
+      if (typeof stats.raw_jpeg_preference === "string") {
+        const pref = stats.raw_jpeg_preference.toLowerCase();
+        if (["auto", "raw", "jpeg"].includes(pref)) {
+          state.scanOptions.raw_jpeg_preference = pref;
+        }
+      }
+      if (typeof stats.pair_raw_jpeg === "boolean") {
+        state.scanOptions.pair_raw_jpeg = stats.pair_raw_jpeg;
+      }
+      if (typeof stats.best_eyes_composite === "boolean") {
+        state.scanOptions.best_eyes_composite = stats.best_eyes_composite;
+      }
+      if (
+        typeof stats.tier2_score_gap === "number"
+        && Number.isFinite(stats.tier2_score_gap)
+        && stats.tier2_score_gap >= 0
+      ) {
+        state.scanOptions.tier2_score_gap = stats.tier2_score_gap;
+      }
+      syncScanOptionsForm();
+      syncScanControls();
+    }
+
+    function syncScanOptionsForm() {
+      const opts = state.scanOptions;
+      el("scan-opt-raw-jpeg").value = opts.raw_jpeg_preference;
+      el("scan-opt-pair-raw-jpeg").checked = Boolean(opts.pair_raw_jpeg);
+      el("scan-opt-with-stacked").checked = Boolean(opts.with_stacked);
+      el("scan-opt-rescan").checked = Boolean(opts.rescan);
+      el("scan-opt-stack-bursts").checked = Boolean(opts.stack_bursts);
+      el("scan-opt-on-existing-stack").value = opts.on_existing_stack;
+      el("scan-opt-on-existing-stack").disabled = !opts.stack_bursts;
+      el("scan-opt-tier2-gap").value = String(opts.tier2_score_gap);
+      el("scan-opt-best-eyes").checked = Boolean(opts.best_eyes_composite);
+    }
+
+    function readScanOptionsForm() {
+      const gapInput = el("scan-opt-tier2-gap");
+      const rawGap = gapInput.value.trim();
+      const parsedGap = rawGap === "" ? Number.NaN : Number(rawGap);
+      if (!Number.isFinite(parsedGap) || parsedGap < 0) {
+        gapInput.setCustomValidity("Enter a non-negative number.");
+        gapInput.reportValidity();
+        return null;
+      }
+      gapInput.setCustomValidity("");
+      const next = {
+        raw_jpeg_preference: el("scan-opt-raw-jpeg").value,
+        pair_raw_jpeg: el("scan-opt-pair-raw-jpeg").checked,
+        with_stacked: el("scan-opt-with-stacked").checked,
+        rescan: el("scan-opt-rescan").checked,
+        stack_bursts: el("scan-opt-stack-bursts").checked,
+        on_existing_stack: el("scan-opt-on-existing-stack").value,
+        tier2_score_gap: parsedGap,
+        best_eyes_composite: el("scan-opt-best-eyes").checked,
+      };
+      state.scanOptions = next;
+      syncScanControls();
+      return next;
+    }
+
+    function syncScanControls() {
+      const scanBtn = el("btn-scan");
+      const runBtn = el("btn-scan-run");
+      const opts = state.scanOptions;
+      scanBtn.disabled = !state.immichConfigured || state.scanning;
+      runBtn.disabled = !state.immichConfigured || state.scanning;
+      scanBtn.textContent = state.scanning ? "Scanning..." : "Scan Library";
+      const summary = [
+        `RAW+JPEG: ${opts.raw_jpeg_preference}`,
+        opts.pair_raw_jpeg ? "pair RAW+JPEG" : null,
+        opts.with_stacked ? "with stacked" : null,
+        opts.rescan ? "rescan" : null,
+        opts.stack_bursts ? `stack bursts (${opts.on_existing_stack})` : null,
+        `tier2 gap: ${opts.tier2_score_gap}`,
+        opts.best_eyes_composite ? "best-eyes composite" : null,
+      ].filter(Boolean);
+      scanBtn.title = `Run scan (${summary.join(", ")})`;
+    }
+
+    function buildScanPayload() {
+      const opts = state.scanOptions;
+      return {
+        raw_jpeg_preference: opts.raw_jpeg_preference,
+        pair_raw_jpeg: Boolean(opts.pair_raw_jpeg),
+        with_stacked: Boolean(opts.with_stacked),
+        rescan: Boolean(opts.rescan),
+        stack_bursts: Boolean(opts.stack_bursts),
+        on_existing_stack: opts.on_existing_stack,
+        tier2_score_gap: Number(opts.tier2_score_gap),
+        best_eyes_composite: Boolean(opts.best_eyes_composite),
+      };
+    }
+
+    async function runLibraryScan() {
+      if (!state.immichConfigured || state.scanning) return;
+      state.scanning = true;
+      syncScanControls();
+      const payload = buildScanPayload();
+      try {
+        const res = await apiJson("/api/scan", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        const parts = [
+          `${res.newly_scored} newly scored`,
+          `${res.burst_groups} bursts`,
+          `${res.junk_flagged} junk`,
+        ];
+        if (res.stacks_created > 0 || payload.stack_bursts) {
+          parts.push(`${res.stacks_created ?? 0} stack(s) created`);
+        }
+        if (res.composites_created > 0 || payload.best_eyes_composite) {
+          parts.push(`${res.composites_created ?? 0} composite(s) created`);
+        }
+        showToast(`Scan finished: ${parts.join(", ")}.`);
+        await refreshData();
+      } catch (err) {
+        showToast(`Scan failed: ${err.message}`);
+      } finally {
+        state.scanning = false;
+        syncScanControls();
+      }
+    }
+
+    function attachLightDismissFallback(dialog) {
+      if ("closedBy" in HTMLDialogElement.prototype || !dialog) return;
+      const isOutsideDialog = (e) => {
+        const r = dialog.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      let pressedOutside = false;
+      dialog.addEventListener("pointerdown", (e) => {
+        pressedOutside = isOutsideDialog(e);
+      });
+      dialog.addEventListener("pointerup", (e) => {
+        if (pressedOutside && isOutsideDialog(e)) dialog.close();
+      });
     }
 
     function applyStats(stats) {
@@ -3010,23 +3287,39 @@
       applyMergePreviewToCards();
     });
 
+    const scanOptionsDialog = el("scan-options-dialog");
+
     el("btn-history").addEventListener("click", openHistoryDrawer);
     el("btn-history-close").addEventListener("click", () => historyDialog.close());
     el("btn-history-refresh").addEventListener("click", loadHistoryDrawer);
 
-    if (!("closedBy" in HTMLDialogElement.prototype)) {
-      const isOutsideDialog = (e, dialog) => {
-        const r = dialog.getBoundingClientRect();
-        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-      };
-      let pressedOutside = false;
-      historyDialog.addEventListener("pointerdown", (e) => {
-        pressedOutside = isOutsideDialog(e, historyDialog);
-      });
-      historyDialog.addEventListener("pointerup", (e) => {
-        if (pressedOutside && isOutsideDialog(e, historyDialog)) historyDialog.close();
-      });
-    }
+    attachLightDismissFallback(historyDialog);
+    attachLightDismissFallback(scanOptionsDialog);
+
+    el("btn-scan-options").addEventListener("click", () => {
+      syncScanOptionsForm();
+      el("scan-opt-tier2-gap").setCustomValidity("");
+      scanOptionsDialog.showModal();
+    });
+    el("scan-opt-stack-bursts").addEventListener("change", (e) => {
+      el("scan-opt-on-existing-stack").disabled = !e.target.checked;
+    });
+    el("scan-opt-tier2-gap").addEventListener("input", (e) => {
+      e.target.setCustomValidity("");
+    });
+    el("btn-scan-options-cancel").addEventListener("click", () => scanOptionsDialog.close());
+    el("btn-scan-options-save").addEventListener("click", () => {
+      if (!readScanOptionsForm()) return;
+      scanOptionsDialog.close();
+      showToast("Scan options saved.");
+    });
+    el("scan-options-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      if (!state.immichConfigured || state.scanning) return;
+      if (!readScanOptionsForm()) return;
+      scanOptionsDialog.close();
+      runLibraryScan();
+    });
 
     el("chk-include-acted").addEventListener("change", (e) => {
       state.junkIncludeActed = e.target.checked;
@@ -3086,21 +3379,7 @@
       }
     });
 
-    el("btn-scan").addEventListener("click", async () => {
-      const btn = el("btn-scan");
-      btn.disabled = true;
-      btn.textContent = "Scanning...";
-      try {
-        const res = await apiJson("/api/scan", { method: "POST", body: JSON.stringify({}) });
-        showToast(`Scan finished: ${res.newly_scored} newly scored, ${res.burst_groups} bursts, ${res.junk_flagged} junk.`);
-        await refreshData();
-      } catch (err) {
-        showToast(`Scan failed: ${err.message}`);
-      } finally {
-        btn.disabled = false;
-        btn.textContent = "Scan Library";
-      }
-    });
+    el("btn-scan").addEventListener("click", runLibraryScan);
 
     const trashDialog = el("trash-dialog");
     trashDialog.addEventListener("close", async () => {
@@ -3121,7 +3400,7 @@
     });
 
     document.addEventListener("keydown", (e) => {
-      if (trashDialog.open || historyDialog.open) return;
+      if (trashDialog.open || historyDialog.open || scanOptionsDialog.open) return;
       const target = e.target;
       const tag = target && target.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (target && target.isContentEditable)) return;

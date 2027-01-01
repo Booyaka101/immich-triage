@@ -278,3 +278,103 @@ async def test_client_connection_error() -> None:
     ) as client:
         with pytest.raises(ImmichConnectionError):
             await client.ping()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status_code", "location"),
+    [
+        (301, "https://other.host/api/server/ping"),
+        (302, "https://other.host/login"),
+        (307, "https://other.host/sso"),
+        (302, None),
+    ],
+)
+async def test_client_rejects_redirects_without_forwarding_api_key(
+    status_code: int, location: str | None
+) -> None:
+    seen_requests: list[httpx.Request] = []
+
+    def _redirect(req: httpx.Request) -> httpx.Response:
+        seen_requests.append(req)
+        headers = {"Location": location} if location else {}
+        return httpx.Response(status_code, headers=headers)
+
+    async with ImmichClient(
+        "http://immich.local",
+        "secret-api-key",
+        transport=httpx.MockTransport(_redirect),
+        max_retries=2,
+    ) as client:
+        with pytest.raises(ImmichApiError) as exc_info:
+            await client.ping()
+
+    assert exc_info.value.status_code == status_code
+    msg = exc_info.value.message
+    assert "IMMICH_URL" in msg
+    assert "x-api-key" in msg
+    if location:
+        assert location in msg
+    assert len(seen_requests) == 1
+    assert str(seen_requests[0].url) == "http://immich.local/api/server/ping"
+
+
+@pytest.mark.asyncio
+async def test_bulk_patch_assets_fallback_is_strict() -> None:
+    # A 404 without "cannot patch" (e.g. missing asset ID) must propagate and keep PATCH active.
+    calls: list[tuple[str, str]] = []
+
+    def _missing_asset_404(req: httpx.Request) -> httpx.Response:
+        calls.append((req.method, req.url.path))
+        return httpx.Response(404, json={"message": "Asset not found"})
+
+    async with ImmichClient(
+        "http://immich.local",
+        "secret-api-key",
+        transport=httpx.MockTransport(_missing_asset_404),
+        max_retries=0,
+    ) as client:
+        with pytest.raises(ImmichApiError) as exc_info:
+            await client.archive_assets(["missing-id"])
+        assert exc_info.value.status_code == 404
+        assert client._asset_update_method == "PATCH"
+        with pytest.raises(ImmichApiError):
+            await client.restore_assets(["missing-id"])
+        assert client._asset_update_method == "PATCH"
+
+    assert calls == [("PATCH", "/api/assets"), ("PATCH", "/api/assets")]
+
+    # Both 405 and 404 "Cannot PATCH /api/assets" fall back to PUT /api/assets.
+    for status_code, message in [
+        (405, "Method Not Allowed"),
+        (404, "Cannot PATCH /api/assets"),
+    ]:
+        fb_calls: list[tuple[str, str]] = []
+
+        def _legacy_server(
+            req: httpx.Request,
+            _code: int = status_code,
+            _msg: str = message,
+            _calls: list[tuple[str, str]] = fb_calls,
+        ) -> httpx.Response:
+            _calls.append((req.method, req.url.path))
+            if req.method == "PATCH":
+                return httpx.Response(_code, json={"message": _msg})
+            return httpx.Response(204)
+
+        async with ImmichClient(
+            "http://immich.local",
+            "secret-api-key",
+            transport=httpx.MockTransport(_legacy_server),
+            max_retries=0,
+        ) as fb_client:
+            count = await fb_client.archive_assets(["asset-1"])
+            assert count == 1
+            assert fb_client._asset_update_method == "PUT"
+            await fb_client.restore_assets(["asset-1"])
+
+        assert fb_calls == [
+            ("PATCH", "/api/assets"),
+            ("PUT", "/api/assets"),
+            ("PUT", "/api/assets"),
+        ]
