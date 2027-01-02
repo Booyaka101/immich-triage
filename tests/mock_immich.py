@@ -55,6 +55,8 @@ class MockImmichState:
     thumbnails: dict[str, bytes] = field(default_factory=dict)
     fullsize_thumbnails: dict[str, bytes] = field(default_factory=dict)
     fullsize_status_code: int | None = None
+    fullsize_redirect_mode: str = "immich"
+    fullsize_redirects: dict[str, str] = field(default_factory=dict)
     duplicate_groups: list[dict[str, Any]] = field(default_factory=list)
     albums: list[dict[str, Any]] = field(default_factory=list)
     album_assets: dict[str, list[str]] = field(default_factory=dict)
@@ -249,6 +251,15 @@ def create_mock_immich_app(state: MockImmichState) -> FastAPI:
                 )
         return out
 
+    _WEB_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif")
+
+    def _is_web_supported_asset(asset_id: str) -> bool:
+        for asset in state.assets:
+            if asset.get("id") == asset_id:
+                fname = str(asset.get("originalFileName") or "").lower()
+                return not fname or fname.endswith(_WEB_IMAGE_EXTS)
+        return True
+
     @app.get("/api/assets/{asset_id}/thumbnail")
     async def get_thumbnail(
         asset_id: str,
@@ -263,11 +274,40 @@ def create_mock_immich_app(state: MockImmichState) -> FastAPI:
                     status_code=state.fullsize_status_code,
                     detail="Fullsize thumbnail unavailable",
                 )
+            if asset_id in state.fullsize_redirects:
+                return Response(
+                    status_code=302,
+                    headers={"Location": state.fullsize_redirects[asset_id]},
+                )
+            if state.fullsize_redirect_mode == "immich":
+                has_full = asset_id in state.fullsize_thumbnails
+                has_preview = asset_id in state.thumbnails
+                if not has_full and not has_preview:
+                    raise HTTPException(status_code=404, detail="Thumbnail not found")
+                if _is_web_supported_asset(asset_id):
+                    return Response(status_code=302, headers={"Location": "original?"})
+                if not has_full:
+                    return Response(
+                        status_code=302,
+                        headers={"Location": f"/api/assets/{asset_id}/thumbnail?size=preview"},
+                    )
             data = state.fullsize_thumbnails.get(asset_id, state.thumbnails.get(asset_id))
         else:
             data = state.thumbnails.get(asset_id)
         if data is None:
             raise HTTPException(status_code=404, detail="Thumbnail not found")
+        return Response(content=data, media_type="image/jpeg")
+
+    @app.get("/api/assets/{asset_id}/original")
+    async def get_original(
+        asset_id: str,
+        x_api_key: str | None = Header(default=None),
+    ) -> Response:
+        _auth(x_api_key)
+        state.recorded_requests.append(("GET", f"/api/assets/{asset_id}/original", None))
+        data = state.fullsize_thumbnails.get(asset_id, state.thumbnails.get(asset_id))
+        if data is None:
+            raise HTTPException(status_code=404, detail="Original asset not found")
         return Response(content=data, media_type="image/jpeg")
 
     def _asset_with_tags(asset: dict[str, Any]) -> dict[str, Any]:

@@ -591,7 +591,7 @@ async def test_pipeline_tier2_strict_gating_swap_and_opt_in_eyes_composite(tmp_p
         assert report.composites_created == 0
         assert not settings.composites_dir.exists()
 
-        # Verify STRICT gating: ONLY c1 & c2 were fetched at size=fullsize!
+        # Verify STRICT gating: ONLY c1 & c2 were fetched at size=fullsize (and followed 302 -> original?)!
         fullsize_reqs = [
             path for _method, path, _body in state.recorded_requests if "size=fullsize" in path
         ]
@@ -601,6 +601,17 @@ async def test_pipeline_tier2_strict_gating_swap_and_opt_in_eyes_composite(tmp_p
                 f"/api/assets/{c2}/thumbnail?size=fullsize",
             ]
         )
+        original_reqs = [
+            path for _method, path, _body in state.recorded_requests if path.endswith("/original")
+        ]
+        assert sorted(original_reqs) == sorted(
+            [
+                f"/api/assets/{c1}/original",
+                f"/api/assets/{c2}/original",
+            ]
+        )
+        assert report.tier2_unavailable == 0
+        assert report.tier2_eval_errors == 0
 
         by_gid = {b["group_id"]: b for b in report.burst_summaries}
         close_summary = by_gid["dup:close-burst"]
@@ -620,14 +631,30 @@ async def test_pipeline_tier2_strict_gating_swap_and_opt_in_eyes_composite(tmp_p
             assert db_by_gid["dup:close-burst"]["tiebreaker"]["swapped"] is True
             assert db_by_gid["dup:clear-burst"]["tiebreaker"] is None
 
-        # Verify graceful fallback when fullsize endpoint returns 404
+        # Verify graceful fallback and explicit failure reporting when fullsize endpoint returns 404
         state.recorded_requests.clear()
         state.fullsize_status_code = 404
         rep_404 = await run_scan(settings, dry_run=True, client_override=client)
         assert rep_404.tier2_tiebreakers_run == 0
         assert rep_404.tier2_swaps == 0
+        assert rep_404.tier2_unavailable == 1
+        assert rep_404.tier2_eval_errors == 0
+        assert any("Tier-2 focus tiebreaker skipped 1/1" in msg for msg in rep_404.errors)
         by_gid_404 = {b["group_id"]: b for b in rep_404.burst_summaries}
         assert by_gid_404["dup:close-burst"]["tiebreaker"]["applied"] is False
+
+        # Verify HEIC burst where fullsize redirects 302 -> /api/assets/{id}/thumbnail?size=preview
+        state.fullsize_status_code = None
+        state.recorded_requests.clear()
+        state.fullsize_thumbnails.clear()
+        for asset in state.assets:
+            if asset["id"] in (c1, c2):
+                asset["originalFileName"] = asset["originalFileName"].replace(".jpg", ".HEIC")
+        rep_heic = await run_scan(settings, dry_run=True, client_override=client)
+        assert rep_heic.tier2_tiebreakers_run == 1
+        assert rep_heic.tier2_unavailable == 0
+        assert f"/api/assets/{c1}/thumbnail?size=preview" in [p for _, p, _ in state.recorded_requests]
+        assert f"/api/assets/{c2}/thumbnail?size=preview" in [p for _, p, _ in state.recorded_requests]
 
     # Now test opt-in best-eyes composite end-to-end in run_scan with a 2-person burst where each frame has 1 blink
     g1 = "70000000-0000-4000-8000-000000000001"
@@ -778,3 +805,46 @@ def test_config_env_and_cli_flags_for_tier2_and_composite(
     assert "--tier2-score-gap" in option_names
     assert "--best-eyes-composite" in option_names
     assert "--no-best-eyes-composite" in option_names
+
+
+def test_cli_scan_reports_tier2_unavailable_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from immich_triage import pipeline as pipeline_mod
+    from immich_triage.pipeline import ScanReport
+
+    async def _fake_scan(*_args: Any, **_kwargs: Any) -> ScanReport:
+        return ScanReport(
+            run_id="run-t2-fail",
+            started_at="2027-01-02T00:00:00Z",
+            finished_at="2027-01-02T00:00:01Z",
+            total_images=4,
+            newly_scored=0,
+            cached_skipped=4,
+            fetch_errors=0,
+            decode_errors=0,
+            burst_groups=2,
+            burst_losers=2,
+            junk_flagged=0,
+            junk_by_category={},
+            dry_run=True,
+            tier2_tiebreakers_run=0,
+            tier2_swaps=0,
+            tier2_unavailable=2,
+            tier2_eval_errors=0,
+            errors=[
+                "Tier-2 focus tiebreaker skipped 2/2 close burst(s): "
+                "fullsize image unavailable (first error: Immich API error (404): Not found)."
+            ],
+        )
+
+    monkeypatch.setattr(pipeline_mod, "run_scan", _fake_scan)
+    runner = CliRunner()
+    res = runner.invoke(
+        cli_app,
+        ["scan", "--dry-run", "--data-dir", str(tmp_path / "cli_t2")],
+        env={"COLUMNS": "240", "NO_COLOR": "1", "TERM": "dumb"},
+    )
+    assert res.exit_code == 0
+    assert "Tier-2 ROI focus tiebreakers: 0 evaluated, 0 winner swap(s), 2 failed (fullsize unavailable)." in res.output
+    assert "Tier-2 focus tiebreaker skipped 2/2 close burst(s)" in res.output

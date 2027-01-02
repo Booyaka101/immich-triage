@@ -119,6 +119,8 @@ class ScanReport:
     junk_summaries: list[dict[str, Any]] = field(default_factory=list)
     tier2_tiebreakers_run: int = 0
     tier2_swaps: int = 0
+    tier2_unavailable: int = 0
+    tier2_eval_errors: int = 0
     composites_created: int = 0
     composite_results: list[dict[str, Any]] = field(default_factory=list)
     metadata_merge_plans: list[dict[str, Any]] = field(default_factory=list)
@@ -1242,6 +1244,16 @@ def _extract_normalized_face_bbox(
     return (fx, fy, fw, fh)
 
 
+@dataclass(slots=True)
+class _Tier2TiebreakerOutcome:
+    groups: list[BurstGroupRecord]
+    evaluated: int = 0
+    swaps: int = 0
+    unavailable: int = 0
+    eval_errors: int = 0
+    warnings: list[str] = field(default_factory=list)
+
+
 async def _run_tier2_focus_tiebreakers(
     groups: list[BurstGroupRecord],
     asset_lookup: dict[str, dict[str, Any]],
@@ -1250,7 +1262,7 @@ async def _run_tier2_focus_tiebreakers(
     *,
     raw_jpeg_preference: str = "auto",
     emit: Callable[[str], None] | None = None,
-) -> tuple[list[BurstGroupRecord], int, int]:
+) -> _Tier2TiebreakerOutcome:
     """Invoke Tier-2 full-res ROI Tenengrad/PSF focus tiebreaker strictly when top-2 gap < threshold."""
     threshold = float(settings.tier2_score_gap_threshold)
     qualifying: dict[int, float] = {}
@@ -1276,7 +1288,7 @@ async def _run_tier2_focus_tiebreakers(
                 needed_ids.append(member.asset_id)
 
     if not qualifying:
-        return groups, 0, 0
+        return _Tier2TiebreakerOutcome(groups=groups)
 
     if emit is not None:
         emit(
@@ -1295,6 +1307,10 @@ async def _run_tier2_focus_tiebreakers(
     updated = list(groups)
     tiebreakers_run = 0
     swaps = 0
+    unavailable = 0
+    eval_errors = 0
+    first_unavailable_error: str | None = None
+    first_eval_error: str | None = None
     for idx, gap in qualifying.items():
         group = updated[idx]
         first_id = group.members[0].asset_id
@@ -1302,6 +1318,12 @@ async def _run_tier2_focus_tiebreakers(
         bytes_a = fetched_full.get(first_id)
         bytes_b = fetched_full.get(second_id)
         if not (isinstance(bytes_a, bytes) and bytes_a and isinstance(bytes_b, bytes) and bytes_b):
+            unavailable += 1
+            if first_unavailable_error is None:
+                for candidate in (bytes_a, bytes_b):
+                    if isinstance(candidate, Exception):
+                        first_unavailable_error = str(candidate)
+                        break
             fallback_tb = {
                 "applied": False,
                 "swapped": False,
@@ -1331,6 +1353,9 @@ async def _run_tier2_focus_tiebreakers(
                 score_gap_threshold=threshold,
             )
         except Exception as exc:  # noqa: BLE001
+            eval_errors += 1
+            if first_eval_error is None:
+                first_eval_error = str(exc)
             fallback_tb = {
                 "applied": False,
                 "swapped": False,
@@ -1350,7 +1375,27 @@ async def _run_tier2_focus_tiebreakers(
             if tb_res.swapped:
                 swaps += 1
 
-    return updated, tiebreakers_run, swaps
+    warnings: list[str] = []
+    if unavailable > 0:
+        detail = f" (first error: {first_unavailable_error})" if first_unavailable_error else ""
+        warnings.append(
+            f"Tier-2 focus tiebreaker skipped {unavailable}/{len(qualifying)} close burst(s): "
+            f"fullsize image unavailable{detail}."
+        )
+    if eval_errors > 0:
+        detail = f" (first error: {first_eval_error})" if first_eval_error else ""
+        warnings.append(
+            f"Tier-2 focus tiebreaker failed on {eval_errors}/{len(qualifying)} close burst(s){detail}."
+        )
+
+    return _Tier2TiebreakerOutcome(
+        groups=updated,
+        evaluated=tiebreakers_run,
+        swaps=swaps,
+        unavailable=unavailable,
+        eval_errors=eval_errors,
+        warnings=warnings,
+    )
 
 
 async def _load_local_or_remote_image_bytes(
@@ -1805,7 +1850,7 @@ async def run_scan(
                 raw_jpeg_preference=effective_raw_pref,
                 pair_raw_jpeg=effective_pair_raw_jpeg,
             )
-            groups, tier2_tiebreakers_run, tier2_swaps = await _run_tier2_focus_tiebreakers(
+            tier2_outcome = await _run_tier2_focus_tiebreakers(
                 groups,
                 asset_lookup,
                 client,
@@ -1813,6 +1858,13 @@ async def run_scan(
                 raw_jpeg_preference=effective_raw_pref,
                 emit=_emit,
             )
+            groups = tier2_outcome.groups
+            tier2_tiebreakers_run = tier2_outcome.evaluated
+            tier2_swaps = tier2_outcome.swaps
+            tier2_unavailable = tier2_outcome.unavailable
+            tier2_eval_errors = tier2_outcome.eval_errors
+            if tier2_outcome.warnings:
+                errors.extend(tier2_outcome.warnings)
             groups = await db.replace_burst_groups(groups)
             active_groups = [g for g in groups if not g.dismissed]
 
@@ -2115,6 +2167,8 @@ async def run_scan(
                 junk_summaries=junk_summaries,
                 tier2_tiebreakers_run=tier2_tiebreakers_run,
                 tier2_swaps=tier2_swaps,
+                tier2_unavailable=tier2_unavailable,
+                tier2_eval_errors=tier2_eval_errors,
                 composites_created=composites_created,
                 composite_results=composite_results,
                 metadata_merge_plans=metadata_merge_plans,

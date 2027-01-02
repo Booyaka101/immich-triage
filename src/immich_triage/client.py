@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 
 VALID_THUMBNAIL_SIZES = frozenset({"thumbnail", "preview", "fullsize"})
+MAX_SAME_ORIGIN_REDIRECTS = 5
 
 
 class ImmichError(Exception):
@@ -250,9 +251,46 @@ def normalize_api_base_url(raw_url: str) -> str:
         raise ImmichConfigError(
             f"Immich URL must start with http:// or https:// (got {raw_url!r})."
         )
+    try:
+        parsed = httpx.URL(cleaned)
+    except httpx.InvalidURL as exc:
+        raise ImmichConfigError(f"Immich URL is malformed (got {raw_url!r}).") from exc
+    if not parsed.host:
+        raise ImmichConfigError(f"Immich URL must include a host (got {raw_url!r}).")
     if cleaned.endswith("/api"):
         return cleaned
     return f"{cleaned}/api"
+
+
+def _url_origin(url: httpx.URL) -> tuple[str, str, int | None]:
+    scheme = url.scheme.lower()
+    host = url.host.lower()
+    port = url.port
+    if port is None:
+        if scheme == "http":
+            port = 80
+        elif scheme == "https":
+            port = 443
+    return (scheme, host, port)
+
+
+def _resolve_same_origin_redirect(
+    request_url: httpx.URL,
+    location: str,
+    expected_origin: tuple[str, str, int | None],
+) -> httpx.URL | None:
+    """Resolve a redirect Location against request_url, returning it only if same-origin."""
+    if not location or "\\" in location or any(ord(ch) < 32 for ch in location):
+        return None
+    try:
+        target = request_url.join(location)
+    except (httpx.InvalidURL, ValueError):
+        return None
+    if target.userinfo or not target.host:
+        return None
+    if _url_origin(target) != expected_origin:
+        return None
+    return target
 
 
 def _as_number(value: Any, caster: type[int] | type[float]) -> Any:
@@ -327,6 +365,7 @@ class ImmichClient:
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.api_base = normalize_api_base_url(base_url)
+        self._origin = _url_origin(httpx.URL(self.api_base))
         cleaned_key = api_key.strip()
         if not cleaned_key:
             raise ImmichConfigError(
@@ -372,11 +411,20 @@ class ImmichClient:
         params: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
     ) -> httpx.Response:
+        upper_method = method.upper()
+        current_url: str | httpx.URL = path
+        current_params: dict[str, Any] | None = params
+        current_json: Any = json
         attempt = 0
+        redirects = 0
         while True:
             try:
                 response = await self._client.request(
-                    method, path, json=json, params=params, headers=headers
+                    upper_method,
+                    current_url,
+                    json=current_json,
+                    params=current_params,
+                    headers=headers,
                 )
             except httpx.TimeoutException as exc:
                 if attempt < self._max_retries:
@@ -397,17 +445,48 @@ class ImmichClient:
 
             if response.is_redirect:
                 location = response.headers.get("location", "").strip()
+                if upper_method == "GET" and location:
+                    next_url = _resolve_same_origin_redirect(
+                        response.request.url, location, self._origin
+                    )
+                    if next_url is not None:
+                        if redirects < MAX_SAME_ORIGIN_REDIRECTS:
+                            redirects += 1
+                            current_url = next_url
+                            current_params = None
+                            current_json = None
+                            continue
+                        raise ImmichApiError(
+                            response.status_code,
+                            f"Immich exceeded {MAX_SAME_ORIGIN_REDIRECTS} same-origin redirects "
+                            f"(last Location: {location}) on {upper_method} {path}.",
+                        )
                 target = f" to {location}" if location else ""
+                if upper_method != "GET":
+                    reason = (
+                        "Point IMMICH_URL at the final Immich URL; "
+                        "redirects are not followed on non-GET requests when sending x-api-key."
+                    )
+                elif not location:
+                    reason = (
+                        "Point IMMICH_URL at the final Immich URL; "
+                        "redirect response is missing a Location header and cannot be followed when sending x-api-key."
+                    )
+                else:
+                    reason = (
+                        "Point IMMICH_URL at the final Immich URL; "
+                        "cross-origin redirects are not followed when sending x-api-key."
+                    )
                 raise ImmichApiError(
                     response.status_code,
-                    f"Immich returned a redirect (HTTP {response.status_code}){target} on {method} {path}. "
-                    "Point IMMICH_URL at the final Immich URL; redirects are not followed when sending x-api-key.",
+                    f"Immich returned a redirect (HTTP {response.status_code}){target} on {upper_method} {path}. "
+                    f"{reason}",
                 )
 
             if response.status_code == 401:
                 detail = _extract_error_message(response)
                 raise ImmichAuthError(
-                    f"Immich authentication failed (HTTP 401) on {method} {path}: {detail}. "
+                    f"Immich authentication failed (HTTP 401) on {upper_method} {path}: {detail}. "
                     "The API key is invalid or revoked; verify IMMICH_API_KEY.",
                     status_code=401,
                 )
@@ -415,7 +494,7 @@ class ImmichClient:
             if response.status_code == 403:
                 detail = _extract_error_message(response)
                 raise ImmichPermissionError(
-                    f"Immich API key lacks required permission (HTTP 403) on {method} {path}: {detail}. "
+                    f"Immich API key lacks required permission (HTTP 403) on {upper_method} {path}: {detail}. "
                     "The key is valid, but missing required scopes (e.g. asset.read, asset.update, "
                     "album.read, albumAsset.create, tag.read, tag.asset, stack.create)."
                 )
@@ -428,7 +507,7 @@ class ImmichClient:
                     await asyncio.sleep(min(delay, 10.0))
                     continue
                 raise ImmichRateLimitError(
-                    f"Immich rate limited {method} {path} (HTTP 429) after retries."
+                    f"Immich rate limited {upper_method} {path} (HTTP 429) after retries."
                 )
 
             if response.status_code in (502, 503, 504) and attempt < self._max_retries:
@@ -695,6 +774,12 @@ class ImmichClient:
             params={"size": normalized_size},
             headers={"Accept": "image/jpeg,image/webp,image/*"},
         )
+        content_type = resp.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if content_type in ("text/html", "application/xhtml+xml"):
+            raise ImmichApiError(
+                502,
+                f"Unexpected HTML response ({content_type}) when fetching {normalized_size} image for asset {asset_id}.",
+            )
         if not resp.content:
             raise ImmichApiError(502, f"Empty thumbnail body returned for asset {asset_id}.")
         return resp.content

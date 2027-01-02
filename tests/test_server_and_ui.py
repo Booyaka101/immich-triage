@@ -672,6 +672,17 @@ async def test_fullsize_image_proxy_cache_lru_traversal_and_fallback(tmp_path: P
         assert r_400_fb.content == preview_bytes
         assert r_400_fb.headers.get("X-Immich-Triage-Fallback") == "preview"
         assert r_400_fb.headers.get("Cache-Control") == "no-store"
+        mock_state.fullsize_status_code = None
+
+        # 5b. HEIC asset without fullsize follows Immich's same-origin 302 -> /api/assets/{id}/thumbnail?size=preview
+        heic_preview = b"\xff\xd8\xff\xe0" + (b"H" * 200)
+        mock_state.assets.append(make_immich_asset_dto("asset-heic", file_name="IMG_99.HEIC"))
+        mock_state.thumbnails["asset-heic"] = heic_preview
+        r_heic = client.get("/api/image/asset-heic?size=fullsize")
+        assert r_heic.status_code == 200
+        assert r_heic.content == heic_preview
+        assert ("GET", "/api/assets/asset-heic/thumbnail?size=fullsize", None) in mock_state.recorded_requests
+        assert ("GET", "/api/assets/asset-heic/thumbnail?size=preview", None) in mock_state.recorded_requests
 
     await mock_client.close()
 
