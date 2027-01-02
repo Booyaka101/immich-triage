@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.6.1 - 2027-01-02
+
+Fixes fullsize image loading on Immich v4.0.1+ by following same-origin `GET` redirects while keeping cross-origin API-key protection strict, and surfaces Tier-2 fullsize failure counts in CLI and scan reports.
+
+- **Same-origin `GET` redirect handling (`client.py`)**: Follows `GET` redirects when `Location` resolves to the exact same origin (scheme, host, and effective port) as `IMMICH_URL` with no userinfo, backslashes, or control characters, up to `MAX_SAME_ORIGIN_REDIRECTS = 5` hops, clearing initial query params on redirected hops so Immich's `original?` and `/api/assets/{id}/thumbnail?size=preview` 302 responses both work in Compare Loupe and Tier-2 focus tiebreakers. Cross-origin redirects, scheme/port mismatches, missing `Location` headers, and all non-`GET` redirects continue to fail fast without forwarding `x-api-key`. `fetch_thumbnail()` also rejects `text/html` / `application/xhtml+xml` responses with HTTP 502 so same-origin auth redirects are never cached as images.
+- **Tier-2 fullsize unavailability reporting (`pipeline.py`, `cli.py`, `server.py`)**: Added `tier2_unavailable` and `tier2_eval_errors` to `ScanReport` and `POST /api/scan`, appended a single concise warning with the first error detail to `report.errors`, and updated `immich-triage scan` to print Tier-2 failure counts even when zero tiebreakers succeeded.
+- **Immich redirect mock and regression tests (`tests/mock_immich.py`, `tests/test_client.py`, `tests/test_server_and_ui.py`, `tests/test_tier2_tiebreaker_and_eyes_composite.py`)**: Updated the mock Immich server to implement `GET /api/assets/{id}/original` and emit Immich's real 302 redirects on `size=fullsize` by default, with full coverage for both redirect flows, origin/method/hop-limit guards, and CLI Tier-2 failure reporting.
+
 ## 1.6.0 - 2027-01-02
 
 Refreshes the local web UI on the Booyaka v3 design system (Pure Paper light and Crisp Obsidian dark palettes with Signal Terracotta accent) with zero external CDN dependencies, search filtering, keyboard shortcuts popover, and cross-frame theme sync.
