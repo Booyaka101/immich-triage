@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.6.0 - 2027-01-02
+
+Refreshes the local web UI on the Booyaka v3 design system (Pure Paper light and Crisp Obsidian dark palettes with Signal Terracotta accent) with zero external CDN dependencies, search filtering, keyboard shortcuts popover, and cross-frame theme sync.
+
+- **Booyaka v3 visual refresh (`static/index.html`)**: Replaced legacy blue-slate tokens across the main workspace, dialogs, History drawer, and darkroom Compare Loupe with Pure Paper / Crisp Obsidian neutral surfaces, Signal Terracotta accents, 3px left semantic card bars, flat neutral disabled CTAs, custom-chevron selects in Scan Options, and zero-CDN inline SVG icons. Fixed dark-mode contrast on `button.danger-solid` by switching its foreground to `var(--on-accent)`.
+- **Instrument chrome, telemetry ledger, and theme sync (`static/index.html`)**: Added the 46px sticky Top Instrument Bar with geometric emblem, flush underline mode tabs, hairline telemetry metric ledger, `?embed=1` mode, and explicit theme toggling persisted under `localStorage["booyaka:theme"]` with same-origin `postMessage` and `storage` event sync.
+- **Search inputs and keyboard shortcuts popover (`static/index.html`)**: Added `#burst-search` and `#junk-search` inputs wired to `/` focus and scoped `Escape` clearing, updated `pruneJunkSelection()` to honor active `#junk-search` filtering, added `Ctrl+Enter` / `Cmd+Enter` primary action triggers, and added a toggleable `?` shortcuts popover.
+
 ## 1.5.0 - 2027-01-01
 
 API-key redirect protection, strict bulk `PATCH /assets` fallback semantics matching `immich-moments`, and an in-UI Scan Options dialog exposing v1.3/v1.4 scan controls.
