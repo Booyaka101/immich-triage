@@ -467,6 +467,11 @@ class ImmichClient:
                         "Point IMMICH_URL at the final Immich URL; "
                         "redirects are not followed on non-GET requests when sending x-api-key."
                     )
+                elif not location:
+                    reason = (
+                        "Point IMMICH_URL at the final Immich URL; "
+                        "redirect response is missing a Location header and cannot be followed when sending x-api-key."
+                    )
                 else:
                     reason = (
                         "Point IMMICH_URL at the final Immich URL; "
@@ -481,7 +486,7 @@ class ImmichClient:
             if response.status_code == 401:
                 detail = _extract_error_message(response)
                 raise ImmichAuthError(
-                    f"Immich authentication failed (HTTP 401) on {method} {path}: {detail}. "
+                    f"Immich authentication failed (HTTP 401) on {upper_method} {path}: {detail}. "
                     "The API key is invalid or revoked; verify IMMICH_API_KEY.",
                     status_code=401,
                 )
@@ -489,7 +494,7 @@ class ImmichClient:
             if response.status_code == 403:
                 detail = _extract_error_message(response)
                 raise ImmichPermissionError(
-                    f"Immich API key lacks required permission (HTTP 403) on {method} {path}: {detail}. "
+                    f"Immich API key lacks required permission (HTTP 403) on {upper_method} {path}: {detail}. "
                     "The key is valid, but missing required scopes (e.g. asset.read, asset.update, "
                     "album.read, albumAsset.create, tag.read, tag.asset, stack.create)."
                 )
@@ -502,7 +507,7 @@ class ImmichClient:
                     await asyncio.sleep(min(delay, 10.0))
                     continue
                 raise ImmichRateLimitError(
-                    f"Immich rate limited {method} {path} (HTTP 429) after retries."
+                    f"Immich rate limited {upper_method} {path} (HTTP 429) after retries."
                 )
 
             if response.status_code in (502, 503, 504) and attempt < self._max_retries:

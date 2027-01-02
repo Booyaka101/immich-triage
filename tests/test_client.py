@@ -27,6 +27,8 @@ def test_normalize_api_base_url() -> None:
         normalize_api_base_url("")
     with pytest.raises(ImmichConfigError):
         normalize_api_base_url("localhost:2283")
+    with pytest.raises(ImmichConfigError):
+        normalize_api_base_url("http://")
 
 
 @pytest.mark.asyncio

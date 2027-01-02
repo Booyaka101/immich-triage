@@ -284,12 +284,13 @@ def create_mock_immich_app(state: MockImmichState) -> FastAPI:
                 has_preview = asset_id in state.thumbnails
                 if not has_full and not has_preview:
                     raise HTTPException(status_code=404, detail="Thumbnail not found")
-                if not has_full and not _is_web_supported_asset(asset_id):
+                if _is_web_supported_asset(asset_id):
+                    return Response(status_code=302, headers={"Location": "original?"})
+                if not has_full:
                     return Response(
                         status_code=302,
                         headers={"Location": f"/api/assets/{asset_id}/thumbnail?size=preview"},
                     )
-                return Response(status_code=302, headers={"Location": "original?"})
             data = state.fullsize_thumbnails.get(asset_id, state.thumbnails.get(asset_id))
         else:
             data = state.thumbnails.get(asset_id)
