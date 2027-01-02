@@ -6,6 +6,7 @@ import httpx
 import pytest
 
 from immich_triage.client import (
+    MAX_SAME_ORIGIN_REDIRECTS,
     ImmichApiError,
     ImmichAuthError,
     ImmichClient,
@@ -282,16 +283,22 @@ async def test_client_connection_error() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("status_code", "location"),
+    ("base_url", "status_code", "location"),
     [
-        (301, "https://other.host/api/server/ping"),
-        (302, "https://other.host/login"),
-        (307, "https://other.host/sso"),
-        (302, None),
+        ("http://immich.local", 301, "https://other.host/api/server/ping"),
+        ("http://immich.local", 302, "https://other.host/login"),
+        ("http://immich.local", 307, "https://other.host/sso"),
+        ("http://immich.local", 302, None),
+        ("http://immich.local", 302, "https://immich.local/api/server/ping"),
+        ("https://immich.local", 302, "http://immich.local/api/server/ping"),
+        ("http://immich.local:2283", 302, "http://immich.local:8080/api/server/ping"),
+        ("http://immich.local", 302, "//evil.host/api/server/ping"),
+        ("http://immich.local", 302, "http://user@immich.local/api/server/ping"),
+        ("http://immich.local", 302, r"\\evil.host/api/server/ping"),
     ],
 )
 async def test_client_rejects_redirects_without_forwarding_api_key(
-    status_code: int, location: str | None
+    base_url: str, status_code: int, location: str | None
 ) -> None:
     seen_requests: list[httpx.Request] = []
 
@@ -301,7 +308,7 @@ async def test_client_rejects_redirects_without_forwarding_api_key(
         return httpx.Response(status_code, headers=headers)
 
     async with ImmichClient(
-        "http://immich.local",
+        base_url,
         "secret-api-key",
         transport=httpx.MockTransport(_redirect),
         max_retries=2,
@@ -316,7 +323,140 @@ async def test_client_rejects_redirects_without_forwarding_api_key(
     if location:
         assert location in msg
     assert len(seen_requests) == 1
-    assert str(seen_requests[0].url) == "http://immich.local/api/server/ping"
+    assert str(seen_requests[0].url) == f"{base_url}/api/server/ping"
+
+
+@pytest.mark.asyncio
+async def test_client_follows_same_origin_get_redirects_for_fullsize_and_enforces_limits() -> None:
+    jpeg_full = b"\xff\xd8\xff\xe0FULL-ORIGINAL"
+    heic_preview = b"\xff\xd8\xff\xe0HEIC-PREVIEW"
+
+    state = MockImmichState(
+        assets=[
+            make_immich_asset_dto("jpeg-asset", file_name="IMG_0001.jpg"),
+            make_immich_asset_dto("heic-asset", file_name="IMG_0002.HEIC"),
+        ],
+        thumbnails={"jpeg-asset": b"small-jpg", "heic-asset": heic_preview},
+        fullsize_thumbnails={"jpeg-asset": jpeg_full},
+    )
+    app = create_mock_immich_app(state)
+
+    async with ImmichClient(
+        "http://mock.local:2283",
+        state.api_key,
+        transport=httpx.ASGITransport(app=app),
+        max_retries=0,
+    ) as client:
+        # Case 1: relative `Location: original?` resolves against request URL on same origin
+        got_full = await client.fetch_thumbnail("jpeg-asset", size="fullsize")
+        assert got_full == jpeg_full
+        assert ("GET", "/api/assets/jpeg-asset/thumbnail?size=fullsize", None) in state.recorded_requests
+        assert ("GET", "/api/assets/jpeg-asset/original", None) in state.recorded_requests
+
+        # Case 2: root-relative `Location: /api/assets/{id}/thumbnail?size=preview` keeps its query string
+        got_heic = await client.fetch_thumbnail("heic-asset", size="fullsize")
+        assert got_heic == heic_preview
+        assert ("GET", "/api/assets/heic-asset/thumbnail?size=fullsize", None) in state.recorded_requests
+        assert ("GET", "/api/assets/heic-asset/thumbnail?size=preview", None) in state.recorded_requests
+
+    # Default port equivalence (http://immich.local -> http://immich.local:80/...) and subpath relative join
+    seen_port_urls: list[str] = []
+
+    def _port_equiv(req: httpx.Request) -> httpx.Response:
+        seen_port_urls.append(str(req.url))
+        assert req.headers.get("x-api-key") == "secret-api-key"
+        if req.url.path == "/immich/api/assets/a1/thumbnail":
+            return httpx.Response(302, headers={"Location": "original?"})
+        if req.url.path == "/immich/api/assets/a1/original":
+            return httpx.Response(
+                302,
+                headers={"Location": "http://immich.local:80/immich/api/assets/a1/final"},
+            )
+        if req.url.path == "/immich/api/assets/a1/final":
+            return httpx.Response(200, content=jpeg_full, headers={"Content-Type": "image/jpeg"})
+        return httpx.Response(404)
+
+    async with ImmichClient(
+        "http://immich.local/immich",
+        "secret-api-key",
+        transport=httpx.MockTransport(_port_equiv),
+        max_retries=0,
+    ) as port_client:
+        assert await port_client.fetch_thumbnail("a1", size="fullsize") == jpeg_full
+    assert seen_port_urls == [
+        "http://immich.local/immich/api/assets/a1/thumbnail?size=fullsize",
+        "http://immich.local/immich/api/assets/a1/original",
+        "http://immich.local/immich/api/assets/a1/final",
+    ]
+
+    # Explicit default port in base URL (https://immich.local:443) matches implicit default port Location
+    async with ImmichClient(
+        "https://immich.local:443",
+        "secret-api-key",
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(302, headers={"Location": "https://immich.local/api/server/ping?ok=1"})
+            if "ok=1" not in str(req.url)
+            else httpx.Response(200, json={"res": "pong"})
+        ),
+        max_retries=0,
+    ) as https_client:
+        assert await https_client.ping() == {"res": "pong"}
+
+    # Non-GET requests must NEVER follow even same-origin redirects
+    non_get_calls: list[str] = []
+
+    def _same_origin_post_redirect(req: httpx.Request) -> httpx.Response:
+        non_get_calls.append(f"{req.method} {req.url}")
+        return httpx.Response(307, headers={"Location": "/api/assets"})
+
+    async with ImmichClient(
+        "http://immich.local",
+        "secret-api-key",
+        transport=httpx.MockTransport(_same_origin_post_redirect),
+        max_retries=0,
+    ) as post_client:
+        with pytest.raises(ImmichApiError) as exc_info:
+            await post_client.archive_assets(["a1"])
+        assert exc_info.value.status_code == 307
+        assert "non-GET" in exc_info.value.message
+        assert len(non_get_calls) == 1
+
+    # Same-origin redirect loop stops cleanly at MAX_SAME_ORIGIN_REDIRECTS
+    loop_count = 0
+
+    def _redirect_loop(req: httpx.Request) -> httpx.Response:
+        nonlocal loop_count
+        loop_count += 1
+        return httpx.Response(302, headers={"Location": f"/api/server/ping?hop={loop_count}"})
+
+    async with ImmichClient(
+        "http://immich.local",
+        "secret-api-key",
+        transport=httpx.MockTransport(_redirect_loop),
+        max_retries=0,
+    ) as loop_client:
+        with pytest.raises(ImmichApiError) as exc_info:
+            await loop_client.ping()
+        assert exc_info.value.status_code == 302
+        assert f"exceeded {MAX_SAME_ORIGIN_REDIRECTS}" in exc_info.value.message
+        assert loop_count == MAX_SAME_ORIGIN_REDIRECTS + 1
+
+    # Same-origin redirect to an HTML login page is rejected by fetch_thumbnail with 502
+    def _html_login(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/thumbnail"):
+            return httpx.Response(302, headers={"Location": "/login"})
+        return httpx.Response(200, content=b"<html>Login</html>", headers={"Content-Type": "text/html; charset=utf-8"})
+
+    async with ImmichClient(
+        "http://immich.local",
+        "secret-api-key",
+        transport=httpx.MockTransport(_html_login),
+        max_retries=0,
+    ) as html_client:
+        with pytest.raises(ImmichApiError) as exc_info:
+            await html_client.fetch_thumbnail("a1", size="fullsize")
+        assert exc_info.value.status_code == 502
+        assert "HTML" in exc_info.value.message
 
 
 @pytest.mark.asyncio
