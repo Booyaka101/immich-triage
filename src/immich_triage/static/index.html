@@ -328,7 +328,7 @@
 
     button.danger-solid {
       background: var(--crimson);
-      color: #ffffff;
+      color: var(--on-accent);
       border-color: var(--crimson);
     }
 
@@ -2740,7 +2740,7 @@
     }
 
     function pruneJunkSelection() {
-      const visibleIds = new Set(state.junk.map((item) => item.asset_id));
+      const visibleIds = new Set(getVisibleJunkItems().map((item) => item.asset_id));
       for (const id of Array.from(state.junkSelected)) {
         if (!visibleIds.has(id)) {
           state.junkSelected.delete(id);
@@ -4311,6 +4311,7 @@
     });
     el("burst-search").addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
+        e.stopPropagation();
         e.target.value = "";
         state.burstQuery = "";
         e.target.blur();
@@ -4320,10 +4321,12 @@
     el("junk-search").addEventListener("input", (e) => {
       state.junkQuery = e.target.value;
       state.junkFocusIdx = 0;
+      pruneJunkSelection();
       renderJunkGrid();
     });
     el("junk-search").addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
+        e.stopPropagation();
         e.target.value = "";
         state.junkQuery = "";
         state.junkFocusIdx = 0;
